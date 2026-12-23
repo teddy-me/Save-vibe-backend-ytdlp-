@@ -10,6 +10,7 @@ import re
 import secrets
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 from typing import Any, Optional
@@ -612,12 +613,75 @@ def is_mp4_compatible_audio(fmt: dict[str, Any]) -> bool:
     return any(k in acodec for k in ("mp4a", "aac", "mp3")) or ext in ("m4a", "mp4", "aac", "mp3")
 
 
+def _sanitize_header_value(raw: Optional[str], max_len: int = 400) -> Optional[str]:
+    if not raw or not isinstance(raw, str):
+        return None
+    cleaned = re.sub(r"[\r\n]+", " ", raw).strip()
+    if not cleaned:
+        return None
+    return cleaned[:max_len]
+
+
+def _write_temp_cookies_file(raw_cookies: str, platform: str) -> Optional[str]:
+    text = raw_cookies.strip()
+    if not text:
+        return None
+    lines = text.splitlines()
+    looks_netscape = "# Netscape" in text or any(
+        (t := line.strip()) and not t.startswith("#") and len(t.split("\t")) >= 7
+        for line in lines
+    )
+    if looks_netscape:
+        content = text if text.endswith("\n") else f"{text}\n"
+    else:
+        domain_map = {
+            "instagram": ".instagram.com",
+            "facebook": ".facebook.com",
+            "tiktok": ".tiktok.com",
+            "youtube": ".youtube.com",
+            "reddit": ".reddit.com",
+        }
+        domain = domain_map.get(platform, "")
+        if not domain:
+            return None
+        out_lines = ["# Netscape HTTP Cookie File"]
+        normalized = text.replace("\r", " ").replace("\n", "; ")
+        for pair in normalized.split(";"):
+            if "=" not in pair:
+                continue
+            name, val = pair.split("=", 1)
+            name = name.strip()
+            val = val.strip()
+            if not name or not val or name.lower() == "cookie":
+                continue
+            out_lines.append(f"{domain}\tTRUE\t/\tTRUE\t0\t{name}\t{val}")
+        if len(out_lines) <= 1:
+            return None
+        content = "\n".join(out_lines) + "\n"
+
+    fd, temp_path = tempfile.mkstemp(prefix="savevibe_ck_", suffix=".txt")
+    try:
+        os.chmod(temp_path, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        return temp_path
+    except Exception:
+        try:
+            os.remove(temp_path)
+        except OSError:
+            pass
+        return None
+
+
 def extract_with_ytdlp(
     url_str: str,
     platform: str,
     proxy_url: Optional[str] = None,
     youtube_clients: Optional[list[str]] = None,
+    cookies_raw: Optional[str] = None,
+    user_agent: Optional[str] = None,
 ) -> dict[str, Any]:
+    safe_ua = _sanitize_header_value(user_agent)
     ydl_opts: dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
@@ -637,9 +701,12 @@ def extract_with_ytdlp(
         "format_sort": ["vcodec:h264", "acodec:aac", "ext:mp4:m4a"],
         "http_headers": {
             "User-Agent": (
-                "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)"
-                if platform == "reddit"
-                else DEFAULT_USER_AGENT
+                safe_ua
+                or (
+                    "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)"
+                    if platform == "reddit"
+                    else DEFAULT_USER_AGENT
+                )
             ),
             "Accept-Language": "en-US,en;q=0.9",
             **({"Cookie": "over18=1"} if platform == "reddit" else {}),
@@ -658,11 +725,24 @@ def extract_with_ytdlp(
     if NODE_PATH:
         ydl_opts["js_runtimes"] = {"node": {}}
 
-    if ACTIVE_COOKIE_FILE and os.path.exists(ACTIVE_COOKIE_FILE):
+    temp_cookie_file: Optional[str] = None
+    if cookies_raw and cookies_raw.strip():
+        temp_cookie_file = _write_temp_cookies_file(cookies_raw, platform)
+
+    if temp_cookie_file:
+        ydl_opts["cookiefile"] = temp_cookie_file
+    elif ACTIVE_COOKIE_FILE and os.path.exists(ACTIVE_COOKIE_FILE):
         ydl_opts["cookiefile"] = ACTIVE_COOKIE_FILE
 
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url_str, download=False)
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url_str, download=False)
+    finally:
+        if temp_cookie_file and os.path.exists(temp_cookie_file):
+            try:
+                os.remove(temp_cookie_file)
+            except OSError:
+                pass
 
     if not info:
         raise ValueError("Could not extract video information from this URL.")
@@ -2701,11 +2781,27 @@ async def extract_video(request: Request, payload: ExtractRequest):
                 )
                 if platform == "reddit":
                     try:
-                        data = await asyncio.to_thread(extract_with_ytdlp, url_str, platform, explicit_proxy or None)
+                        data = await asyncio.to_thread(
+                            extract_with_ytdlp,
+                            url_str,
+                            platform,
+                            explicit_proxy or None,
+                            None,
+                            payload.cookies,
+                            payload.userAgent,
+                        )
                     except Exception:
                         data = await asyncio.to_thread(extract_reddit_fallback_sync, url_str, explicit_proxy or None)
                 else:
-                    data = await asyncio.to_thread(extract_with_ytdlp, url_str, platform, explicit_proxy or None)
+                    data = await asyncio.to_thread(
+                        extract_with_ytdlp,
+                        url_str,
+                        platform,
+                        explicit_proxy or None,
+                        None,
+                        payload.cookies,
+                        payload.userAgent,
+                    )
 
             extract_cache[cache_key] = data
             return {"success": True, "cached": False, "data": data}
