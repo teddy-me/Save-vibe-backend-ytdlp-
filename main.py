@@ -201,6 +201,74 @@ YOUTUBE_PROXIES = load_youtube_proxies()
 _youtube_proxy_lock = threading.Lock()
 _youtube_proxy_idx = 0
 
+# Sticky residential proxy for Instagram (reuses one IP so login cookies don't jump locations)
+_raw_ig_sticky_proxy = (
+    os.getenv("INSTAGRAM_STICKY_PROXY", "").strip()
+    or os.getenv("YTDLP_INSTAGRAM_PROXY", "").strip()
+)
+INSTAGRAM_STICKY_PROXY: Optional[str] = (
+    parse_proxy_entry(_raw_ig_sticky_proxy) if _raw_ig_sticky_proxy else None
+)
+_ig_sticky_lock = threading.Lock()
+_ig_sticky_proxy: Optional[str] = None
+ig_dp_cache: TTLCache[str, dict[str, Any]] = TTLCache(maxsize=500, ttl=600)
+
+
+def get_instagram_sticky_proxy_candidates(
+    explicit_proxy: Optional[str] = None,
+    max_tries: int = 3,
+) -> list[Optional[str]]:
+    global _ig_sticky_proxy
+    candidates: list[Optional[str]] = []
+    seen: set[str] = set()
+
+    def _add(p: Optional[str]) -> None:
+        if not p or p in seen:
+            return
+        seen.add(p)
+        candidates.append(p)
+
+    # 1. Explicit CMS sticky proxy has highest priority
+    _add(explicit_proxy)
+    # 2. Dedicated INSTAGRAM_STICKY_PROXY env var
+    _add(INSTAGRAM_STICKY_PROXY)
+
+    # 3. Remembered healthy sticky proxy from YOUTUBE_PROXIES pool
+    if YOUTUBE_PROXIES:
+        with _ig_sticky_lock:
+            sticky = _ig_sticky_proxy
+        if sticky and sticky not in failed_proxies:
+            _add(sticky)
+        healthy = [p for p in YOUTUBE_PROXIES if p not in failed_proxies and p not in seen]
+        unhealthy = [p for p in YOUTUBE_PROXIES if p in failed_proxies and p not in seen]
+        for p in healthy + unhealthy:
+            if len(candidates) >= max_tries:
+                break
+            _add(p)
+
+    candidates = candidates[:max_tries]
+    if not candidates:
+        candidates.append(None)
+    return candidates
+
+
+def set_instagram_sticky_proxy(proxy_url: Optional[str]) -> None:
+    global _ig_sticky_proxy
+    if not proxy_url:
+        return
+    with _ig_sticky_lock:
+        _ig_sticky_proxy = proxy_url
+
+
+def clear_instagram_sticky_proxy(proxy_url: Optional[str]) -> None:
+    global _ig_sticky_proxy
+    if not proxy_url:
+        return
+    failed_proxies[proxy_url] = True
+    with _ig_sticky_lock:
+        if _ig_sticky_proxy == proxy_url:
+            _ig_sticky_proxy = None
+
 
 def get_youtube_proxy_candidates(max_tries: int = 6, exclude_proxy: Optional[str] = None) -> list[Optional[str]]:
     global _youtube_proxy_idx
@@ -227,6 +295,13 @@ class ExtractRequest(BaseModel):
     proxyUrl: Optional[str] = None
     cookies: Optional[str] = None
     userAgent: Optional[str] = None
+
+
+class InstagramDpRequest(BaseModel):
+    username: str
+    cookies: Optional[str] = None
+    userAgent: Optional[str] = None
+    proxyUrl: Optional[str] = None
 
 
 _rate_limit_lock = threading.Lock()
@@ -2072,6 +2147,7 @@ async def health_check():
         "cookies_loaded": bool(ACTIVE_COOKIE_FILE and os.path.exists(ACTIVE_COOKIE_FILE)),
         "youtube_enabled": True,
         "youtube_proxies_loaded": len(YOUTUBE_PROXIES),
+        "instagram_sticky_proxy_configured": bool(INSTAGRAM_STICKY_PROXY),
         "prefer_client_merge": PREFER_CLIENT_MERGE,
         "api_secret_configured": bool(API_SECRET),
     }
@@ -2728,6 +2804,423 @@ def extract_reddit_fallback_sync(url_str: str, proxy_url: Optional[str] = None) 
             "qualityList": quality_list,
             "qualities": qualities,
         }
+
+
+_IG_RESERVED_PATHS = {
+    "p",
+    "reel",
+    "reels",
+    "tv",
+    "stories",
+    "story",
+    "s",
+    "explore",
+    "accounts",
+    "direct",
+    "about",
+    "legal",
+    "developer",
+    "developers",
+    "help",
+    "privacy",
+    "terms",
+    "press",
+    "api",
+    "graphql",
+    "directory",
+    "download",
+    "challenge",
+    "emails",
+    "web",
+    "nametag",
+    "ar",
+    "topics",
+    "audio",
+}
+
+
+def _parse_instagram_cookie_map(raw_cookies: Optional[str]) -> dict[str, str]:
+    jar: dict[str, str] = {}
+    if not raw_cookies or not raw_cookies.strip():
+        return jar
+    lines = raw_cookies.splitlines()
+    looks_netscape = "# Netscape" in raw_cookies or any(
+        (t := line.strip()) and not t.startswith("#") and len(t.split("\t")) >= 7
+        for line in lines
+    )
+    if looks_netscape:
+        for line in lines:
+            trimmed = line.strip()
+            if not trimmed:
+                continue
+            normalized = (
+                trimmed[len("#HttpOnly_"):]
+                if trimmed.startswith("#HttpOnly_")
+                else ("" if trimmed.startswith("#") else trimmed)
+            )
+            if not normalized:
+                continue
+            parts = normalized.split("\t")
+            if len(parts) >= 7:
+                domain = parts[0].lower()
+                if "instagram" in domain or "instagr.am" in domain:
+                    name = _sanitize_header_value(parts[5], 128)
+                    val = _sanitize_header_value("\t".join(parts[6:]), 2048)
+                    if name and val and not re.search(r"[;\s]", name):
+                        jar[name] = val
+    else:
+        cleaned = re.sub(r"[\r\n]+", "; ", raw_cookies)
+        for pair in cleaned.split(";"):
+            if "=" not in pair:
+                continue
+            name_raw, val_raw = pair.split("=", 1)
+            name = _sanitize_header_value(name_raw, 128)
+            val = _sanitize_header_value(val_raw, 2048)
+            if name and val and name.lower() != "cookie" and not re.search(r"[;\s]", name):
+                jar[name] = val
+    return jar
+
+
+def _is_allowed_instagram_host(hostname: str) -> bool:
+    host = hostname.lower().rstrip(".")
+    return any(_is_allowed_host_or_subdomain(host, d) for d in ("instagram.com", "instagr.am"))
+
+
+def _is_allowed_instagram_cdn_url(raw_url: str) -> bool:
+    try:
+        parsed = urlparse(raw_url)
+        if parsed.scheme != "https" or parsed.username or parsed.password:
+            return False
+        host = (parsed.hostname or "").lower().rstrip(".")
+        return any(
+            _is_allowed_host_or_subdomain(host, d)
+            for d in ("cdninstagram.com", "fbcdn.net", "instagram.com")
+        )
+    except Exception:
+        return False
+
+
+def _is_login_wall_url(url_str: str) -> bool:
+    lower = url_str.lower()
+    return "/accounts/login" in lower or "/challenge/" in lower
+
+
+def _pick_best_ig_dp(user: dict[str, Any]) -> Optional[dict[str, Any]]:
+    candidates: list[dict[str, Any]] = []
+    hd_info = user.get("hd_profile_pic_url_info")
+    if isinstance(hd_info, dict) and isinstance(hd_info.get("url"), str) and _is_allowed_instagram_cdn_url(hd_info["url"]):
+        candidates.append({
+            "url": hd_info["url"],
+            "width": int(hd_info.get("width") or 0) or None,
+            "height": int(hd_info.get("height") or 0) or None,
+        })
+    hd_versions = user.get("hd_profile_pic_versions")
+    if isinstance(hd_versions, list):
+        valid_versions = [
+            v for v in hd_versions
+            if isinstance(v, dict) and isinstance(v.get("url"), str) and _is_allowed_instagram_cdn_url(v["url"])
+        ]
+        valid_versions.sort(
+            key=lambda v: int(v.get("width") or 0) * int(v.get("height") or 0),
+            reverse=True,
+        )
+        for v in valid_versions:
+            candidates.append({
+                "url": v["url"],
+                "width": int(v.get("width") or 0) or None,
+                "height": int(v.get("height") or 0) or None,
+            })
+    for key in ("profile_pic_url_hd", "profile_pic_url"):
+        val = user.get(key)
+        if isinstance(val, str) and _is_allowed_instagram_cdn_url(val):
+            candidates.append({"url": val, "width": None, "height": None})
+
+    if not candidates:
+        return None
+    with_dims = [c for c in candidates if c.get("width") and c.get("height")]
+    if with_dims:
+        with_dims.sort(key=lambda c: (c["width"] or 0) * (c["height"] or 0), reverse=True)
+        return with_dims[0]
+    return candidates[0]
+
+
+async def _fetch_ig_profile_with_safe_redirects(
+    client: httpx.AsyncClient,
+    initial_url: str,
+    headers: dict[str, str],
+    max_redirects: int = 4,
+) -> tuple[httpx.Response, str]:
+    current_url = initial_url
+    for hop in range(max_redirects + 1):
+        parsed = urlparse(current_url)
+        if parsed.scheme not in ("http", "https") or parsed.username or parsed.password:
+            raise ValueError("Invalid redirect target.")
+        if not _is_allowed_instagram_host(parsed.hostname or ""):
+            raise ValueError("Blocked non-Instagram redirect target.")
+
+        res = await client.get(current_url, headers=headers, follow_redirects=False)
+        if 300 <= res.status_code < 400:
+            location = res.headers.get("location")
+            if not location or hop == max_redirects:
+                return res, (httpx.URL(current_url).join(location).__str__() if location else current_url)
+            next_url = str(httpx.URL(current_url).join(location))
+            if _is_login_wall_url(next_url):
+                return res, next_url
+            current_url = next_url
+            continue
+        return res, current_url
+    raise ValueError("Too many redirects from Instagram.")
+
+
+@app.post("/api/instagram-dp", dependencies=[Depends(verify_api_key)])
+async def fetch_instagram_dp(request: Request, payload: InstagramDpRequest):
+    """Fetch Instagram profile picture (HD), full name, and bio using direct HTTP + sticky residential proxy (no yt-dlp)."""
+    check_backend_rate_limit(request, "instagram_dp", max_requests=45, window_sec=60)
+
+    username = (payload.username or "").strip().lstrip("@").rstrip("/").strip()
+    if (
+        not username
+        or len(username) > 30
+        or not re.fullmatch(r"[A-Za-z0-9._]+", username)
+        or ".." in username
+        or username == "."
+        or username.lower() in _IG_RESERVED_PATHS
+    ):
+        return {
+            "success": False,
+            "errorCode": "IG_DP_INVALID_INPUT",
+            "error": "Please enter a valid Instagram username or profile URL.",
+            "status": 400,
+        }
+
+    cache_key = username.lower()
+    cached = ig_dp_cache.get(cache_key)
+    if cached:
+        return {"success": True, "cached": True, "data": cached}
+
+    explicit_proxy = (
+        validate_safe_proxy_url(payload.proxyUrl)
+        if payload.proxyUrl and payload.proxyUrl.strip()
+        else None
+    )
+
+    cookie_map = _parse_instagram_cookie_map(payload.cookies)
+    has_session = bool(cookie_map.get("sessionid"))
+    cookie_header = "; ".join(f"{k}={v}" for k, v in cookie_map.items())
+    csrf = cookie_map.get("csrftoken")
+    ua = _sanitize_header_value(payload.userAgent) or (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/131.0.0.0 Safari/537.36"
+    )
+    headers: dict[str, str] = {
+        "User-Agent": ua,
+        "x-ig-app-id": "936619743392459",
+        "Accept": "*/*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "X-ASBD-ID": "129477",
+        "X-Requested-With": "XMLHttpRequest",
+        "Origin": "https://www.instagram.com",
+        "Referer": f"https://www.instagram.com/{quote(username)}/",
+        "Sec-Fetch-Dest": "empty",
+        "Sec-Fetch-Mode": "cors",
+        "Sec-Fetch-Site": "same-origin",
+    }
+    if cookie_header:
+        headers["Cookie"] = cookie_header
+    if csrf:
+        headers["X-CSRFToken"] = csrf
+
+    endpoints = (
+        f"https://www.instagram.com/api/v1/users/web_profile_info/?username={quote(username)}",
+        f"https://i.instagram.com/api/v1/users/web_profile_info/?username={quote(username)}",
+    )
+    proxy_candidates = get_instagram_sticky_proxy_candidates(explicit_proxy, max_tries=3)
+
+    user_obj: Optional[dict[str, Any]] = None
+    user_not_found = False
+    login_required = False
+    rate_limited = False
+    last_status = 0
+
+    for candidate_proxy in proxy_candidates:
+        try:
+            async with httpx.AsyncClient(
+                proxy=candidate_proxy,
+                timeout=httpx.Timeout(connect=7.0, read=10.0, write=7.0, pool=7.0),
+                follow_redirects=False,
+                verify=True,
+            ) as client:
+                proxy_hit_429 = False
+                for endpoint in endpoints:
+                    try:
+                        res, final_url = await _fetch_ig_profile_with_safe_redirects(
+                            client, endpoint, headers
+                        )
+                        last_status = res.status_code
+
+                        if res.status_code == 404:
+                            user_not_found = True
+                            break
+
+                        if res.status_code == 429:
+                            rate_limited = True
+                            proxy_hit_429 = True
+                            continue
+
+                        if _is_login_wall_url(final_url) or res.status_code in (401, 403):
+                            login_required = True
+                            continue
+
+                        content_type = (res.headers.get("content-type") or "").lower()
+                        if res.status_code != 200:
+                            continue
+
+                        if "json" not in content_type:
+                            login_required = True
+                            continue
+
+                        body = res.json()
+                        if not isinstance(body, dict):
+                            continue
+
+                        msg = str(body.get("message") or "").lower()
+                        title = str(body.get("error_title") or "").lower()
+                        if (
+                            "login_required" in msg
+                            or "checkpoint_required" in msg
+                            or "useragent mismatch" in msg
+                            or "logged out" in title
+                            or (str(body.get("status") or "").lower() == "fail" and body.get("require_login"))
+                        ):
+                            login_required = True
+                            continue
+
+                        data_part = body.get("data")
+                        if isinstance(data_part, dict) and "user" in data_part:
+                            if not data_part.get("user"):
+                                user_not_found = True
+                                break
+                            if isinstance(data_part["user"], dict):
+                                user_obj = data_part["user"]
+                                break
+                    except httpx.HTTPError:
+                        continue
+                    except ValueError:
+                        continue
+
+                if user_obj or user_not_found:
+                    if candidate_proxy:
+                        set_instagram_sticky_proxy(candidate_proxy)
+                    break
+
+                if proxy_hit_429 and candidate_proxy:
+                    clear_instagram_sticky_proxy(candidate_proxy)
+                    continue
+
+                if login_required:
+                    # Cookie/session rejection will repeat across proxies; stop early
+                    break
+        except Exception:
+            if candidate_proxy:
+                clear_instagram_sticky_proxy(candidate_proxy)
+            continue
+
+    if not user_obj:
+        if user_not_found:
+            return {
+                "success": False,
+                "status": 404,
+                "errorCode": "IG_DP_USER_NOT_FOUND",
+                "error": f'Instagram account "@{username}" was not found. Please check the username spelling and try again.',
+            }
+        if rate_limited:
+            return {
+                "success": False,
+                "status": 429,
+                "errorCode": "IG_RATE_LIMITED",
+                "error": "Instagram temporarily rate-limited requests from this server. Please wait a minute and try again.",
+            }
+        if login_required and has_session:
+            return {
+                "success": False,
+                "status": 401,
+                "errorCode": "IG_DP_COOKIES_EXPIRED",
+                "error": "Instagram rejected the configured session cookies (expired or verification required). Please refresh the Instagram cookies in Admin → Downloader settings.",
+            }
+        if login_required:
+            return {
+                "success": False,
+                "status": 401,
+                "errorCode": "IG_DP_LOGIN_REQUIRED",
+                "error": "Instagram requires valid session cookies to fetch profile details. Please add Instagram cookies in Admin → Downloader settings.",
+            }
+        return {
+            "success": False,
+            "status": 502,
+            "errorCode": "IG_DP_FETCH_FAILED",
+            "error": (
+                "Could not fetch this Instagram profile right now. Please verify the username and try again."
+                if last_status
+                else "Could not connect to Instagram profile endpoint. Please try again shortly."
+            ),
+        }
+
+    best_pic = _pick_best_ig_dp(user_obj)
+    resolved_username = (
+        user_obj.get("username").strip()
+        if isinstance(user_obj.get("username"), str) and user_obj.get("username").strip()
+        else username
+    )
+    is_private = bool(user_obj.get("is_private"))
+    is_verified = bool(user_obj.get("is_verified"))
+
+    if not best_pic:
+        return {
+            "success": False,
+            "status": 403 if is_private else 404,
+            "errorCode": "IG_DP_PRIVATE_ACCOUNT" if is_private else "IG_DP_NO_IMAGE",
+            "error": (
+                f'The account "@{resolved_username}" is private and Instagram did not return a downloadable profile picture.'
+                if is_private
+                else f'No high-resolution profile picture was found for "@{resolved_username}".'
+            ),
+        }
+
+    edge_followed = user_obj.get("edge_followed_by")
+    edge_follow = user_obj.get("edge_follow")
+    edge_media = user_obj.get("edge_owner_to_timeline_media")
+    follower_count = (
+        edge_followed.get("count")
+        if isinstance(edge_followed, dict) and isinstance(edge_followed.get("count"), int)
+        else (user_obj.get("follower_count") if isinstance(user_obj.get("follower_count"), int) else None)
+    )
+    following_count = (
+        edge_follow.get("count")
+        if isinstance(edge_follow, dict) and isinstance(edge_follow.get("count"), int)
+        else (user_obj.get("following_count") if isinstance(user_obj.get("following_count"), int) else None)
+    )
+    media_count = (
+        edge_media.get("count")
+        if isinstance(edge_media, dict) and isinstance(edge_media.get("count"), int)
+        else (user_obj.get("media_count") if isinstance(user_obj.get("media_count"), int) else None)
+    )
+
+    result_data = {
+        "username": resolved_username,
+        "fullName": user_obj.get("full_name").strip() if isinstance(user_obj.get("full_name"), str) else "",
+        "bio": user_obj.get("biography").strip() if isinstance(user_obj.get("biography"), str) else "",
+        "isPrivate": is_private,
+        "isVerified": is_verified,
+        "imageUrl": best_pic["url"],
+        "width": best_pic.get("width"),
+        "height": best_pic.get("height"),
+        "followerCount": follower_count,
+        "followingCount": following_count,
+        "mediaCount": media_count,
+    }
+    ig_dp_cache[cache_key] = result_data
+    return {"success": True, "cached": False, "data": result_data}
 
 
 @app.post("/api/extract", dependencies=[Depends(verify_api_key)])
