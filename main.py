@@ -668,7 +668,34 @@ def extract_with_ytdlp(
         raise ValueError("Could not extract video information from this URL.")
 
     # Handle playlist/carousel wrapper if yt-dlp returns entries
+    carousel_slides: list[dict[str, Any]] = []
     if "entries" in info and isinstance(info["entries"], list) and len(info["entries"]) > 0:
+        for entry in info["entries"]:
+            if not isinstance(entry, dict):
+                continue
+            best_url = ""
+            best_w = None
+            best_h = None
+            entry_thumbs = entry.get("thumbnails")
+            if isinstance(entry_thumbs, list) and entry_thumbs:
+                sorted_thumbs = sorted(
+                    [t for t in entry_thumbs if isinstance(t, dict) and isinstance(t.get("url"), str)],
+                    key=lambda t: int(t.get("width") or 0),
+                    reverse=True,
+                )
+                if sorted_thumbs:
+                    best_url = sorted_thumbs[0]["url"]
+                    best_w = sorted_thumbs[0].get("width")
+                    best_h = sorted_thumbs[0].get("height")
+            if not best_url and isinstance(entry.get("thumbnail"), str):
+                best_url = entry["thumbnail"]
+            if best_url:
+                carousel_slides.append({
+                    "imageUrl": best_url,
+                    "width": best_w,
+                    "height": best_h,
+                    "type": "video" if entry.get("duration") else "image",
+                })
         first_entry = next((e for e in info["entries"] if e), None)
         if first_entry:
             info = first_entry
@@ -1362,6 +1389,7 @@ def extract_with_ytdlp(
         "bestAudioUrl": audio_download_url,
         "qualityList": quality_list,
         "qualities": qualities,
+        **({"slides": carousel_slides} if carousel_slides else {}),
     }
 
 
