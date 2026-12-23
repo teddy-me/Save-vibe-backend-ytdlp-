@@ -3064,6 +3064,105 @@ def _extract_ig_dp_from_html(page_html: str, username: str) -> Optional[dict[str
     }
 
 
+_IG_ANDROID_UA = (
+    "Instagram 317.0.0.34.109 Android "
+    "(33/13; 420dpi; 1080x2400; samsung; SM-S918B; dm3q; qcom; en_US; 567890123)"
+)
+_IG_JSON_UID_PATTERNS = (
+    re.compile(r'\\?"profile_id\\?"\s*:\s*\\?"(\d{4,20})\\?"'),
+    re.compile(r'\\?"target_id\\?"\s*:\s*\\?"(\d{4,20})\\?"'),
+    re.compile(r'"profilePage_(\d{4,20})"'),
+)
+
+
+def _extract_ig_user_id_from_html(page_html: str) -> Optional[str]:
+    if not page_html:
+        return None
+    snippet = page_html[:_IG_HTML_MAX_BYTES]
+    for pattern in _IG_JSON_UID_PATTERNS:
+        m = pattern.search(snippet)
+        if m:
+            return m.group(1)
+    return None
+
+
+def _html_looks_like_login_wall(page_html: str) -> bool:
+    if not page_html:
+        return False
+    lower = page_html[:_IG_HTML_MAX_BYTES].lower()
+    if "<title>login" in lower or "<title>instagram</title>" in lower and "loginform" in lower:
+        return True
+    if "accounts/login/?next=" in lower and "profile_pic_url" not in lower and "og:image" not in lower:
+        return True
+    return False
+
+
+def _html_looks_like_page_missing(page_html: str) -> bool:
+    if not page_html:
+        return False
+    lower = page_html[:_IG_HTML_MAX_BYTES].lower()
+    return (
+        "sorry, this page isn't available" in lower
+        or "sorry, this page isn&#039;t available" in lower
+        or "sorry, this page isn\\u0027t available" in lower
+        or "the link you followed may be broken" in lower
+        or "this page may have been removed" in lower
+    )
+
+
+def _load_instagram_cookies(payload_cookies: Optional[str]) -> tuple[dict[str, str], str]:
+    """Load Instagram cookies from request payload, falling back to VPS ACTIVE_COOKIE_FILE."""
+    payload_map = _parse_instagram_cookie_map(payload_cookies)
+    if payload_map.get("sessionid"):
+        return payload_map, "cms"
+
+    file_map: dict[str, str] = {}
+    if ACTIVE_COOKIE_FILE and os.path.exists(ACTIVE_COOKIE_FILE):
+        try:
+            with open(ACTIVE_COOKIE_FILE, "r", encoding="utf-8", errors="ignore") as f:
+                file_map = _parse_instagram_cookie_map(f.read())
+        except OSError:
+            file_map = {}
+
+    if file_map.get("sessionid"):
+        merged = dict(payload_map)
+        merged.update(file_map)
+        return merged, "vps_file"
+
+    if payload_map:
+        return payload_map, "cms_no_session"
+    if file_map:
+        return file_map, "vps_file_no_session"
+    return {}, "none"
+
+
+def _response_body_looks_like_login(body: dict[str, Any]) -> bool:
+    msg = str(body.get("message") or "").lower()
+    title = str(body.get("error_title") or "").lower()
+    return (
+        "login_required" in msg
+        or "checkpoint_required" in msg
+        or "useragent mismatch" in msg
+        or "logged out" in title
+        or (str(body.get("status") or "").lower() == "fail" and bool(body.get("require_login")))
+    )
+
+
+def _has_hd_ig_pic(user: Optional[dict[str, Any]]) -> bool:
+    if not isinstance(user, dict):
+        return False
+    hd_info = user.get("hd_profile_pic_url_info")
+    if isinstance(hd_info, dict) and isinstance(hd_info.get("url"), str) and _is_valid_real_ig_dp_url(hd_info["url"]):
+        return True
+    hd_versions = user.get("hd_profile_pic_versions")
+    if isinstance(hd_versions, list) and any(
+        isinstance(v, dict) and isinstance(v.get("url"), str) and _is_valid_real_ig_dp_url(v["url"])
+        for v in hd_versions
+    ):
+        return True
+    return False
+
+
 async def _fetch_ig_profile_with_safe_redirects(
     client: curl_requests.AsyncSession,
     initial_url: str,
@@ -3124,17 +3223,15 @@ async def fetch_instagram_dp(request: Request, payload: InstagramDpRequest):
         else None
     )
 
-    cookie_map = _parse_instagram_cookie_map(payload.cookies)
+    cookie_map, cookie_source = _load_instagram_cookies(payload.cookies)
     has_session = bool(cookie_map.get("sessionid"))
     cookie_header = "; ".join(f"{k}={v}" for k, v in cookie_map.items())
     csrf = cookie_map.get("csrftoken")
-    ua = _sanitize_header_value(payload.userAgent) or (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/131.0.0.0 Safari/537.36"
-    )
-    headers: dict[str, str] = {
-        "User-Agent": ua,
+    custom_ua = _sanitize_header_value(payload.userAgent)
+
+    # Let curl_cffi(impersonate="chrome") supply its own matched Chrome User-Agent & sec-ch-ua
+    # unless an explicit custom UA was configured in Admin settings.
+    web_headers: dict[str, str] = {
         "x-ig-app-id": "936619743392459",
         "Accept": "*/*",
         "Accept-Language": "en-US,en;q=0.9",
@@ -3146,13 +3243,14 @@ async def fetch_instagram_dp(request: Request, payload: InstagramDpRequest):
         "Sec-Fetch-Mode": "cors",
         "Sec-Fetch-Site": "same-origin",
     }
-    if cookie_header:
-        headers["Cookie"] = cookie_header
-    if csrf:
-        headers["X-CSRFToken"] = csrf
-
+    mobile_headers: dict[str, str] = {
+        "User-Agent": custom_ua or _IG_ANDROID_UA,
+        "x-ig-app-id": "936619743392459",
+        "Accept": "*/*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "X-ASBD-ID": "129477",
+    }
     html_headers: dict[str, str] = {
-        "User-Agent": ua,
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9",
         "Sec-Fetch-Dest": "document",
@@ -3160,23 +3258,44 @@ async def fetch_instagram_dp(request: Request, payload: InstagramDpRequest):
         "Sec-Fetch-Site": "none",
         "Upgrade-Insecure-Requests": "1",
     }
+    if custom_ua:
+        web_headers["User-Agent"] = custom_ua
+        html_headers["User-Agent"] = custom_ua
     if cookie_header:
+        web_headers["Cookie"] = cookie_header
+        mobile_headers["Cookie"] = cookie_header
         html_headers["Cookie"] = cookie_header
+    if csrf:
+        web_headers["X-CSRFToken"] = csrf
+        mobile_headers["X-CSRFToken"] = csrf
 
     profile_page_url = f"https://www.instagram.com/{quote(username)}/"
-    endpoints = (
-        f"https://www.instagram.com/api/v1/users/web_profile_info/?username={quote(username)}",
-        f"https://i.instagram.com/api/v1/users/web_profile_info/?username={quote(username)}",
+    profile_endpoints = (
+        (
+            "web_profile_info",
+            f"https://www.instagram.com/api/v1/users/web_profile_info/?username={quote(username)}",
+            web_headers,
+        ),
+        (
+            "i_web_profile_info",
+            f"https://i.instagram.com/api/v1/users/web_profile_info/?username={quote(username)}",
+            mobile_headers,
+        ),
     )
+    topsearch_url = f"https://www.instagram.com/web/search/topsearch/?context=blended&query={quote(username)}"
     proxy_candidates = get_instagram_sticky_proxy_candidates(explicit_proxy, max_tries=3)
 
     user_obj: Optional[dict[str, Any]] = None
+    search_user_fallback: Optional[dict[str, Any]] = None
+    html_user_fallback: Optional[dict[str, Any]] = None
+    discovered_user_id: Optional[str] = None
     http_404 = False
+    page_missing = False
     soft_user_null = False
-    user_not_found = False
     login_required = False
     rate_limited = False
     last_status = 0
+    last_endpoint = "none"
 
     for candidate_proxy in proxy_candidates:
         try:
@@ -3190,22 +3309,23 @@ async def fetch_instagram_dp(request: Request, payload: InstagramDpRequest):
 
             async with curl_requests.AsyncSession(**session_kwargs) as client:
                 proxy_hit_429 = False
-                for endpoint in endpoints:
+
+                # Step 1: web_profile_info (www + mobile i.instagram.com)
+                for ep_name, endpoint, ep_headers in profile_endpoints:
                     try:
                         res, final_url = await _fetch_ig_profile_with_safe_redirects(
-                            client, endpoint, headers
+                            client, endpoint, ep_headers
                         )
                         last_status = res.status_code
+                        last_endpoint = ep_name
 
                         if res.status_code == 404:
                             http_404 = True
                             continue
-
                         if res.status_code == 429:
                             rate_limited = True
                             proxy_hit_429 = True
                             continue
-
                         if _is_login_wall_url(final_url) or res.status_code in (401, 403):
                             login_required = True
                             continue
@@ -3213,7 +3333,6 @@ async def fetch_instagram_dp(request: Request, payload: InstagramDpRequest):
                         content_type = (res.headers.get("content-type") or "").lower()
                         if res.status_code != 200:
                             continue
-
                         if "json" not in content_type:
                             login_required = True
                             continue
@@ -3221,55 +3340,140 @@ async def fetch_instagram_dp(request: Request, payload: InstagramDpRequest):
                         body = res.json()
                         if not isinstance(body, dict):
                             continue
-
-                        msg = str(body.get("message") or "").lower()
-                        title = str(body.get("error_title") or "").lower()
-                        if (
-                            "login_required" in msg
-                            or "checkpoint_required" in msg
-                            or "useragent mismatch" in msg
-                            or "logged out" in title
-                            or (str(body.get("status") or "").lower() == "fail" and body.get("require_login"))
-                        ):
+                        if _response_body_looks_like_login(body):
                             login_required = True
                             continue
 
                         data_part = body.get("data")
                         if isinstance(data_part, dict) and "user" in data_part:
                             if not data_part.get("user"):
-                                # Instagram often returns 200 {"data":{"user":null}} as a soft block;
-                                # keep trying the next endpoint and HTML fallback instead of aborting.
                                 soft_user_null = True
                                 continue
                             if isinstance(data_part["user"], dict):
                                 user_obj = data_part["user"]
+                                uid_val = user_obj.get("id") or user_obj.get("pk")
+                                if uid_val is not None and str(uid_val).isdigit():
+                                    discovered_user_id = str(uid_val)
                                 break
                     except (CurlRequestsError, ValueError):
                         continue
 
-                # Public profile HTML fallback when API endpoints didn't return user data
+                # Step 2: topsearch fallback (resolves user_id & basic DP even if web_profile_info returns null/404)
                 if not user_obj and not proxy_hit_429:
+                    try:
+                        ts_res, ts_final_url = await _fetch_ig_profile_with_safe_redirects(
+                            client, topsearch_url, web_headers
+                        )
+                        last_status = ts_res.status_code
+                        last_endpoint = "topsearch"
+                        if ts_res.status_code == 429:
+                            rate_limited = True
+                            proxy_hit_429 = True
+                        elif _is_login_wall_url(ts_final_url) or ts_res.status_code in (401, 403):
+                            login_required = True
+                        elif ts_res.status_code == 200 and "json" in (ts_res.headers.get("content-type") or "").lower():
+                            ts_body = ts_res.json()
+                            if isinstance(ts_body, dict):
+                                if _response_body_looks_like_login(ts_body):
+                                    login_required = True
+                                else:
+                                    users_list = ts_body.get("users")
+                                    if isinstance(users_list, list):
+                                        target_lower = username.lower()
+                                        for entry in users_list:
+                                            u = entry.get("user") if isinstance(entry, dict) else None
+                                            if (
+                                                isinstance(u, dict)
+                                                and isinstance(u.get("username"), str)
+                                                and u["username"].strip().lower() == target_lower
+                                            ):
+                                                search_user_fallback = u
+                                                pk_val = u.get("pk") or u.get("id")
+                                                if pk_val is not None and str(pk_val).isdigit():
+                                                    discovered_user_id = str(pk_val)
+                                                break
+                    except (CurlRequestsError, ValueError):
+                        pass
+
+                # Step 3: Public profile HTML fallback (extracts profile pic, full name & user_id)
+                if not user_obj and not discovered_user_id and not proxy_hit_429:
                     try:
                         html_res, html_final_url = await _fetch_ig_profile_with_safe_redirects(
                             client, profile_page_url, html_headers
                         )
+                        last_status = html_res.status_code
+                        last_endpoint = "html_profile"
                         if html_res.status_code == 429:
                             rate_limited = True
                             proxy_hit_429 = True
-                        elif (
-                            html_res.status_code == 200
-                            and not _is_login_wall_url(html_final_url)
-                        ):
-                            fallback_user = _extract_ig_dp_from_html(html_res.text, username)
+                        elif _is_login_wall_url(html_final_url):
+                            login_required = True
+                        elif html_res.status_code == 404:
+                            page_missing = True
+                        elif html_res.status_code == 200:
+                            page_text = html_res.text or ""
+                            fallback_user = _extract_ig_dp_from_html(page_text, username)
                             if fallback_user:
-                                user_obj = fallback_user
-                                http_404 = False
-                                soft_user_null = False
-                                user_not_found = False
+                                html_user_fallback = fallback_user
+                            uid_from_html = _extract_ig_user_id_from_html(page_text)
+                            if uid_from_html:
+                                discovered_user_id = uid_from_html
+                            if not fallback_user and not uid_from_html:
+                                if _html_looks_like_page_missing(page_text):
+                                    page_missing = True
+                                elif _html_looks_like_login_wall(page_text):
+                                    login_required = True
                     except (CurlRequestsError, ValueError):
                         pass
 
+                # Step 4: Full HD /users/{user_id}/info/ lookup for 1080p+ hd_profile_pic_url_info, bio & stats
+                if discovered_user_id and not _has_hd_ig_pic(user_obj) and not proxy_hit_429:
+                    info_endpoints = (
+                        (
+                            "i_user_info",
+                            f"https://i.instagram.com/api/v1/users/{discovered_user_id}/info/",
+                            mobile_headers,
+                        ),
+                        (
+                            "www_user_info",
+                            f"https://www.instagram.com/api/v1/users/{discovered_user_id}/info/",
+                            web_headers,
+                        ),
+                    )
+                    for ep_name, info_url, info_headers in info_endpoints:
+                        try:
+                            info_res, info_final_url = await _fetch_ig_profile_with_safe_redirects(
+                                client, info_url, info_headers
+                            )
+                            last_status = info_res.status_code
+                            last_endpoint = ep_name
+                            if info_res.status_code == 429:
+                                rate_limited = True
+                                proxy_hit_429 = True
+                                break
+                            if _is_login_wall_url(info_final_url) or info_res.status_code in (401, 403):
+                                login_required = True
+                                continue
+                            if info_res.status_code == 200 and "json" in (info_res.headers.get("content-type") or "").lower():
+                                info_body = info_res.json()
+                                if isinstance(info_body, dict):
+                                    if _response_body_looks_like_login(info_body):
+                                        login_required = True
+                                        continue
+                                    info_user = info_body.get("user")
+                                    if isinstance(info_user, dict):
+                                        user_obj = info_user
+                                        break
+                        except (CurlRequestsError, ValueError):
+                            continue
+
+                if not user_obj:
+                    user_obj = html_user_fallback or search_user_fallback
+
                 if user_obj:
+                    http_404 = False
+                    page_missing = False
+                    soft_user_null = False
                     if candidate_proxy:
                         set_instagram_sticky_proxy(candidate_proxy)
                     break
@@ -3278,14 +3482,12 @@ async def fetch_instagram_dp(request: Request, payload: InstagramDpRequest):
                     clear_instagram_sticky_proxy(candidate_proxy)
                     continue
 
-                if http_404:
-                    user_not_found = True
+                if page_missing:
                     if candidate_proxy:
                         set_instagram_sticky_proxy(candidate_proxy)
                     break
 
-                if login_required and not soft_user_null:
-                    # Cookie/session rejection will repeat across proxies; stop early
+                if login_required and not http_404 and not soft_user_null:
                     break
         except Exception:
             if candidate_proxy:
@@ -3293,7 +3495,14 @@ async def fetch_instagram_dp(request: Request, payload: InstagramDpRequest):
             continue
 
     if not user_obj:
-        if user_not_found or http_404:
+        # Non-secret diagnostic log on VPS to pinpoint cookie/proxy/endpoint issues
+        print(
+            f"[ig-dp] fail user={username} has_session={has_session} cookie_src={cookie_source} "
+            f"proxy_tries={len(proxy_candidates)} last_ep={last_endpoint} last_status={last_status} "
+            f"http_404={http_404} page_missing={page_missing} soft_null={soft_user_null} "
+            f"login_req={login_required} rate_lim={rate_limited} uid={bool(discovered_user_id)}"
+        )
+        if page_missing:
             return {
                 "success": False,
                 "status": 404,
@@ -3314,14 +3523,14 @@ async def fetch_instagram_dp(request: Request, payload: InstagramDpRequest):
                 "errorCode": "IG_DP_COOKIES_EXPIRED",
                 "error": "Instagram rejected the configured session cookies (expired or verification required). Please refresh the Instagram cookies in Admin → Downloader settings.",
             }
-        if login_required:
+        if login_required or (not has_session and (http_404 or soft_user_null)):
             return {
                 "success": False,
                 "status": 401,
                 "errorCode": "IG_DP_LOGIN_REQUIRED",
                 "error": "Instagram requires valid session cookies to fetch profile details. Please add Instagram cookies in Admin → Downloader settings.",
             }
-        if soft_user_null:
+        if http_404 and not soft_user_null:
             return {
                 "success": False,
                 "status": 404,
