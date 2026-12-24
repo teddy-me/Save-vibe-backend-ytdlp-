@@ -3323,11 +3323,22 @@ _IG_ANDROID_UA = (
     "(33/13; 420dpi; 1080x2400; samsung; SM-S918B; dm3q; qcom; en_US; 567890123)"
 )
 _IG_CRAWLER_UA = "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)"
+_IG_GQL_PROFILE_DOC_IDS = (
+    "28717443601247930",
+    "26762473490008061",
+)
 _IG_JSON_UID_PATTERNS = (
     re.compile(r'\\?"profile_id\\?"\s*:\s*\\?"(\d{4,20})\\?"'),
     re.compile(r'\\?"target_id\\?"\s*:\s*\\?"(\d{4,20})\\?"'),
     re.compile(r'\\?"user_id\\?"\s*:\s*\\?"(\d{4,20})\\?"'),
     re.compile(r'"profilePage_(\d{4,20})"'),
+)
+_IG_LSD_RE = re.compile(r'"LSD"\s*,\s*\[\]\s*,\s*\{\s*"token"\s*:\s*"([^"]{6,120})"')
+_IG_LSD_ALT_RE = re.compile(r'"lsd"\s*:\s*"([^"]{6,120})"')
+_IG_DTSG_RE = re.compile(r'"DTSG(?:Initial|Init)Data"\s*,\s*\[\]\s*,\s*\{\s*"token"\s*:\s*"([^"]{6,240})"')
+_IG_APP_ID_RE = re.compile(r'"appId"\s*:\s*"(\d{10,20})"')
+_IG_DYNAMIC_PROFILE_DOC_ID_RE = re.compile(
+    r'PolarisProfilePageContentQuery.{0,120}?"(\d{14,22})"'
 )
 
 
@@ -3340,6 +3351,26 @@ def _extract_ig_user_id_from_html(page_html: str) -> Optional[str]:
         if m:
             return m.group(1)
     return None
+
+
+def _extract_ig_gql_tokens_from_html(page_html: str) -> dict[str, str]:
+    tokens: dict[str, str] = {}
+    if not page_html:
+        return tokens
+    snippet = page_html[:_IG_HTML_MAX_BYTES]
+    lsd_m = _IG_LSD_RE.search(snippet) or _IG_LSD_ALT_RE.search(snippet)
+    if lsd_m:
+        tokens["lsd"] = lsd_m.group(1)
+    dtsg_m = _IG_DTSG_RE.search(snippet)
+    if dtsg_m:
+        tokens["fb_dtsg"] = dtsg_m.group(1)
+    app_m = _IG_APP_ID_RE.search(snippet)
+    if app_m:
+        tokens["app_id"] = app_m.group(1)
+    doc_m = _IG_DYNAMIC_PROFILE_DOC_ID_RE.search(snippet)
+    if doc_m:
+        tokens["doc_id"] = doc_m.group(1)
+    return tokens
 
 
 def _html_looks_like_login_wall(page_html: str, username: Optional[str] = None) -> bool:
@@ -3567,8 +3598,12 @@ async def _fetch_ig_mobile_api_user(
                         break
                     if res.status_code in (401, 403):
                         saw_login = True
+                        reason = _summarize_ig_api_reason(res)
                         if trace is not None:
-                            trace.append(f"{ep_name}[{variant_name}]={res.status_code}:{_summarize_ig_api_reason(res)}")
+                            trace.append(f"{ep_name}[{variant_name}]={res.status_code}:{reason}")
+                        # Instagram WAF block applies to the entire httpx client/IP; don't hammer 3 times
+                        if "something_went_wrong" in reason.lower() or "sorry" in reason.lower():
+                            break
                         continue
                     if 300 <= res.status_code < 400:
                         loc = res.headers.get("location") or ""
@@ -3625,6 +3660,178 @@ async def _fetch_ig_mobile_api_user(
                     if trace is not None:
                         trace.append(f"{ep_name}[{variant_name}]=err:{type(exc).__name__}")
                     continue
+
+    return best_user, best_ep, last_status, hit_429, saw_login, saw_default
+
+
+async def _fetch_ig_graphql_user(
+    *,
+    client: Any,
+    user_id: str,
+    username: str,
+    target_lower: str,
+    cookie_header: str,
+    csrf: Optional[str],
+    custom_ua: str,
+    gql_tokens: dict[str, str],
+    trace: Optional[list[str]] = None,
+) -> tuple[Optional[dict[str, Any]], str, int, bool, bool, bool]:
+    """
+    Query Instagram's modern PolarisProfilePageContentQuery GraphQL endpoint using the
+    same curl_cffi Chrome session + tokens extracted from html_profile.
+    """
+    app_id = gql_tokens.get("app_id") or "936619743392459"
+    lsd = gql_tokens.get("lsd") or ""
+    fb_dtsg = gql_tokens.get("fb_dtsg") or ""
+    doc_ids: list[str] = []
+    if gql_tokens.get("doc_id"):
+        doc_ids.append(gql_tokens["doc_id"])
+    for d_id in _IG_GQL_PROFILE_DOC_IDS:
+        if d_id not in doc_ids:
+            doc_ids.append(d_id)
+
+    gql_headers: dict[str, str] = {
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Accept": "*/*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Origin": "https://www.instagram.com",
+        "Referer": f"https://www.instagram.com/{quote(username)}/",
+        "X-IG-App-ID": app_id,
+        "X-ASBD-ID": "129477",
+        "X-FB-Friendly-Name": "PolarisProfilePageContentQuery",
+        "X-Requested-With": "XMLHttpRequest",
+        "Sec-Fetch-Dest": "empty",
+        "Sec-Fetch-Mode": "cors",
+        "Sec-Fetch-Site": "same-origin",
+    }
+    if custom_ua:
+        gql_headers["User-Agent"] = custom_ua
+    if cookie_header:
+        gql_headers["Cookie"] = cookie_header
+    if csrf:
+        gql_headers["X-CSRFToken"] = csrf
+    if lsd:
+        gql_headers["X-FB-LSD"] = lsd
+
+    variables = json.dumps(
+        {
+            "id": str(user_id),
+            "render_surface": "PROFILE",
+            "enable_integrity_filters": True,
+        },
+        separators=(",", ":"),
+    )
+
+    best_user: Optional[dict[str, Any]] = None
+    best_ep = "none"
+    best_score = 0
+    last_status = 0
+    hit_429 = False
+    saw_login = False
+    saw_default = False
+
+    if trace is not None:
+        trace.append(f"gql_tok[lsd={bool(lsd)},dtsg={bool(fb_dtsg)},dyn={bool(gql_tokens.get('doc_id'))}]")
+
+    gql_urls = (
+        ("gql_query", "https://www.instagram.com/graphql/query"),
+        ("api_graphql", "https://www.instagram.com/api/graphql"),
+    )
+    for ep_name, gql_url in gql_urls:
+        if hit_429 or _has_hd_ig_pic(best_user):
+            break
+        for doc_id in doc_ids:
+            form_data: dict[str, str] = {
+                "av": "0",
+                "__d": "www",
+                "__user": "0",
+                "__a": "1",
+                "fb_api_caller_class": "RelayModern",
+                "fb_api_req_friendly_name": "PolarisProfilePageContentQuery",
+                "variables": variables,
+                "server_timestamps": "true",
+                "doc_id": doc_id,
+            }
+            if lsd:
+                form_data["lsd"] = lsd
+            if fb_dtsg:
+                form_data["fb_dtsg"] = fb_dtsg
+                form_data["jazoest"] = "2" + str(sum(ord(c) for c in fb_dtsg))
+            try:
+                res = await client.post(gql_url, headers=gql_headers, data=form_data, allow_redirects=False)
+                last_status = res.status_code
+                if res.status_code == 429:
+                    hit_429 = True
+                    if trace is not None:
+                        trace.append(f"{ep_name}[{doc_id[-5:]}]=429")
+                    break
+                if res.status_code in (401, 403):
+                    saw_login = True
+                    if trace is not None:
+                        trace.append(f"{ep_name}[{doc_id[-5:]}]={res.status_code}:{_summarize_ig_api_reason(res)}")
+                    break
+                if res.status_code != 200:
+                    if trace is not None:
+                        trace.append(f"{ep_name}[{doc_id[-5:]}]={res.status_code}:{_summarize_ig_api_reason(res)}")
+                    continue
+                ctype = (res.headers.get("content-type") or "").lower()
+                if "json" not in ctype:
+                    if trace is not None:
+                        trace.append(f"{ep_name}[{doc_id[-5:]}]=200:{_summarize_ig_api_reason(res)}")
+                    break
+                body = res.json()
+                if not isinstance(body, dict):
+                    if trace is not None:
+                        trace.append(f"{ep_name}[{doc_id[-5:]}]=200:json_non_dict")
+                    continue
+                if _response_body_looks_like_login(body):
+                    saw_login = True
+                    if trace is not None:
+                        trace.append(f"{ep_name}[{doc_id[-5:]}]=200:{_summarize_ig_api_reason(res)}")
+                    break
+                data_part = body.get("data")
+                gql_user: Optional[dict[str, Any]] = None
+                if isinstance(data_part, dict):
+                    cand = data_part.get("user") or data_part.get("xig_user_by_igid_v2")
+                    if isinstance(cand, dict):
+                        gql_user = cand
+                if gql_user is None:
+                    gql_user = _find_ig_user_node_in_json(body, target_lower)
+                if not isinstance(gql_user, dict):
+                    err_hint = _summarize_ig_api_reason(res)
+                    errs = body.get("errors")
+                    if isinstance(errs, list) and errs and isinstance(errs[0], dict) and errs[0].get("message"):
+                        clean_err = re.sub(r"[^A-Za-z0-9_.\- /]+", "", str(errs[0]["message"])).strip().replace(" ", "_")
+                        if clean_err:
+                            err_hint = f"gql:{clean_err[:36]}"
+                    if trace is not None:
+                        trace.append(f"{ep_name}[{doc_id[-5:]}]=200:{err_hint}")
+                    continue
+                g_uname = gql_user.get("username")
+                if isinstance(g_uname, str) and g_uname.strip() and g_uname.strip().lower() != target_lower:
+                    if trace is not None:
+                        trace.append(f"{ep_name}[{doc_id[-5:]}]=200:uname_mismatch")
+                    continue
+                if _pick_best_ig_dp(gql_user):
+                    score = _ig_dp_quality_score(gql_user)
+                    if trace is not None:
+                        trace.append(f"{ep_name}[{doc_id[-5:]}]=200:dim={_fmt_ig_dim(gql_user)}")
+                    if score > best_score:
+                        best_score = score
+                        best_user = gql_user
+                        best_ep = ep_name
+                    if _has_hd_ig_pic(gql_user):
+                        return best_user, best_ep, last_status, hit_429, saw_login, saw_default
+                else:
+                    saw_default = True
+                    if trace is not None:
+                        trace.append(f"{ep_name}[{doc_id[-5:]}]=200:default_avatar")
+            except (CurlRequestsError, ValueError) as exc:
+                if trace is not None:
+                    trace.append(f"{ep_name}[{doc_id[-5:]}]=err:{type(exc).__name__}")
+                continue
+        if best_user:
+            break
 
     return best_user, best_ep, last_status, hit_429, saw_login, saw_default
 
@@ -3920,8 +4127,9 @@ async def fetch_instagram_dp(request: Request, payload: InstagramDpRequest):
                         print(f"[ig-dp] req_err user={username} proxy={proxy_label} ep=topsearch err={exc}")
 
                 # Step 3: Profile HTML fallback (authenticated first, then unauthenticated public/crawler HTML
-                # since logged-in HTML often omits SSR profile metadata while public/crawler HTML includes og:image)
+                # since logged-in HTML often omits SSR profile metadata while providing user_id + GraphQL tokens)
                 html_winning_ep = "html_profile"
+                gql_tokens: dict[str, str] = {}
                 if not user_obj and not discovered_user_id and not proxy_hit_429:
                     html_attempts: list[tuple[str, dict[str, str]]] = []
                     if cookie_header:
@@ -3956,6 +4164,10 @@ async def fetch_instagram_dp(request: Request, payload: InstagramDpRequest):
                                 break
                             if html_res.status_code == 200:
                                 page_text = html_res.text or ""
+                                page_tokens = _extract_ig_gql_tokens_from_html(page_text)
+                                for tk, tv in page_tokens.items():
+                                    if tv and (ep_name == "html_profile" or tk not in gql_tokens):
+                                        gql_tokens[tk] = tv
                                 fallback_user = _extract_ig_dp_from_html(page_text, username)
                                 if fallback_user:
                                     if meta_user_holder is None:
@@ -3996,9 +4208,107 @@ async def fetch_instagram_dp(request: Request, payload: InstagramDpRequest):
                             trace_steps.append(f"{ep_name}=err:{type(exc).__name__}")
                             print(f"[ig-dp] req_err user={username} proxy={proxy_label} ep={ep_name} err={exc}")
 
-                # Step 4: Full HD mobile + web /users/{user_id}/info/ & /users/{username}/usernameinfo/
-                # Prefer clean non-Chrome mobile client for i.instagram.com first so we get 1080x1080 hd_profile_pic_url_info,
-                # and NEVER let a lower-resolution response overwrite a higher-resolution user_obj.
+                # Step 4a: Authenticated GraphQL PolarisProfilePageContentQuery via curl_cffi Chrome session
+                if discovered_user_id and not _has_hd_ig_pic(user_obj) and not proxy_hit_429:
+                    try:
+                        g_user, g_ep, g_status, g_429, g_login, g_default = await _fetch_ig_graphql_user(
+                            client=client,
+                            user_id=discovered_user_id,
+                            username=username,
+                            target_lower=target_lower,
+                            cookie_header=cookie_header,
+                            csrf=csrf,
+                            custom_ua=custom_ua,
+                            gql_tokens=gql_tokens,
+                            trace=trace_steps,
+                        )
+                        if g_status:
+                            last_status = g_status
+                            last_endpoint = g_ep if g_ep != "none" else "gql_query"
+                        if g_429:
+                            rate_limited = True
+                        if g_login and not g_user:
+                            login_required = True
+                        if g_default:
+                            default_avatar_seen = True
+                        if g_user:
+                            if meta_user_holder is None:
+                                meta_user_holder = g_user
+                            if _ig_dp_quality_score(g_user) > _ig_dp_quality_score(user_obj):
+                                user_obj = _merge_ig_user_metadata(g_user, user_obj or meta_user_holder)
+                                winning_endpoint = g_ep
+                    except Exception as exc:
+                        last_proxy_error = f"gql:{type(exc).__name__}"
+                        trace_steps.append(f"gql=err:{type(exc).__name__}")
+                        print(f"[ig-dp] req_err user={username} proxy={proxy_label} ep=gql err={exc}")
+
+                # Step 4b: curl_cffi Chrome-TLS /users/{user_id}/info/ (try BOTH i.instagram.com and www.instagram.com;
+                # do NOT skip i_user_info_web when www_user_info hits 429 since they are separate rate-limit buckets)
+                if discovered_user_id and not _has_hd_ig_pic(user_obj):
+                    info_endpoints = (
+                        (
+                            "i_user_info_web",
+                            f"https://i.instagram.com/api/v1/users/{discovered_user_id}/info/",
+                            mobile_web_headers,
+                        ),
+                        (
+                            "www_user_info",
+                            f"https://www.instagram.com/api/v1/users/{discovered_user_id}/info/",
+                            web_headers,
+                        ),
+                    )
+                    for ep_name, info_url, info_headers in info_endpoints:
+                        try:
+                            info_res, info_final_url = await _fetch_ig_profile_with_safe_redirects(
+                                client, info_url, info_headers
+                            )
+                            last_status = info_res.status_code
+                            last_endpoint = ep_name
+                            if info_res.status_code == 429:
+                                rate_limited = True
+                                trace_steps.append(f"{ep_name}=429")
+                                continue
+                            if _is_login_wall_url(info_final_url) or info_res.status_code in (401, 403):
+                                login_required = True
+                                r_path = (urlparse(info_final_url).path or "")[:32] if _is_login_wall_url(info_final_url) else _summarize_ig_api_reason(info_res)
+                                trace_steps.append(f"{ep_name}={info_res.status_code}:{r_path}")
+                                continue
+                            if info_res.status_code == 200 and "json" in (info_res.headers.get("content-type") or "").lower():
+                                info_body = info_res.json()
+                                if isinstance(info_body, dict):
+                                    if _response_body_looks_like_login(info_body):
+                                        login_required = True
+                                        trace_steps.append(f"{ep_name}=200:{_summarize_ig_api_reason(info_res)}")
+                                        continue
+                                    info_user = info_body.get("user")
+                                    if isinstance(info_user, dict):
+                                        i_uname = info_user.get("username")
+                                        if isinstance(i_uname, str) and i_uname.strip() and i_uname.strip().lower() != target_lower:
+                                            trace_steps.append(f"{ep_name}=200:uname_mismatch")
+                                            continue
+                                        if meta_user_holder is None:
+                                            meta_user_holder = info_user
+                                        if _pick_best_ig_dp(info_user):
+                                            trace_steps.append(f"{ep_name}=200:dim={_fmt_ig_dim(info_user)}")
+                                            if _ig_dp_quality_score(info_user) > _ig_dp_quality_score(user_obj):
+                                                user_obj = _merge_ig_user_metadata(info_user, user_obj or meta_user_holder)
+                                                winning_endpoint = ep_name
+                                            if _has_hd_ig_pic(user_obj):
+                                                break
+                                        else:
+                                            default_avatar_seen = True
+                                            trace_steps.append(f"{ep_name}=200:default_avatar")
+                                    else:
+                                        trace_steps.append(f"{ep_name}=200:{_summarize_ig_api_reason(info_res)}")
+                            else:
+                                trace_steps.append(f"{ep_name}={info_res.status_code}:{_summarize_ig_api_reason(info_res)}")
+                        except (CurlRequestsError, ValueError) as exc:
+                            last_proxy_error = f"{ep_name}:{type(exc).__name__}"
+                            trace_steps.append(f"{ep_name}=err:{type(exc).__name__}")
+                            print(f"[ig-dp] req_err user={username} proxy={proxy_label} ep={ep_name} err={exc}")
+                            continue
+
+                # Step 4c: Last-resort clean httpx Android mobile client (breaks early if WAF returns 403)
                 if not _has_hd_ig_pic(user_obj) and not proxy_hit_429:
                     mobile_endpoints: list[tuple[str, str]] = []
                     if discovered_user_id:
@@ -4042,71 +4352,6 @@ async def fetch_instagram_dp(request: Request, payload: InstagramDpRequest):
                         last_proxy_error = f"i_mobile:{type(exc).__name__}"
                         trace_steps.append(f"i_mobile=err:{type(exc).__name__}")
                         print(f"[ig-dp] req_err user={username} proxy={proxy_label} ep=i_mobile err={exc}")
-
-                if discovered_user_id and not _has_hd_ig_pic(user_obj) and not proxy_hit_429:
-                    info_endpoints = (
-                        (
-                            "www_user_info",
-                            f"https://www.instagram.com/api/v1/users/{discovered_user_id}/info/",
-                            web_headers,
-                        ),
-                        (
-                            "i_user_info_web",
-                            f"https://i.instagram.com/api/v1/users/{discovered_user_id}/info/",
-                            mobile_web_headers,
-                        ),
-                    )
-                    for ep_name, info_url, info_headers in info_endpoints:
-                        try:
-                            info_res, info_final_url = await _fetch_ig_profile_with_safe_redirects(
-                                client, info_url, info_headers
-                            )
-                            last_status = info_res.status_code
-                            last_endpoint = ep_name
-                            if info_res.status_code == 429:
-                                rate_limited = True
-                                proxy_hit_429 = True
-                                trace_steps.append(f"{ep_name}=429")
-                                break
-                            if _is_login_wall_url(info_final_url) or info_res.status_code in (401, 403):
-                                login_required = True
-                                r_path = (urlparse(info_final_url).path or "")[:32] if _is_login_wall_url(info_final_url) else _summarize_ig_api_reason(info_res)
-                                trace_steps.append(f"{ep_name}={info_res.status_code}:{r_path}")
-                                continue
-                            if info_res.status_code == 200 and "json" in (info_res.headers.get("content-type") or "").lower():
-                                info_body = info_res.json()
-                                if isinstance(info_body, dict):
-                                    if _response_body_looks_like_login(info_body):
-                                        login_required = True
-                                        trace_steps.append(f"{ep_name}=200:{_summarize_ig_api_reason(info_res)}")
-                                        continue
-                                    info_user = info_body.get("user")
-                                    if isinstance(info_user, dict):
-                                        i_uname = info_user.get("username")
-                                        if isinstance(i_uname, str) and i_uname.strip() and i_uname.strip().lower() != target_lower:
-                                            trace_steps.append(f"{ep_name}=200:uname_mismatch")
-                                            continue
-                                        if meta_user_holder is None:
-                                            meta_user_holder = info_user
-                                        if _pick_best_ig_dp(info_user):
-                                            trace_steps.append(f"{ep_name}=200:dim={_fmt_ig_dim(info_user)}")
-                                            if _ig_dp_quality_score(info_user) > _ig_dp_quality_score(user_obj):
-                                                user_obj = _merge_ig_user_metadata(info_user, user_obj or meta_user_holder)
-                                                winning_endpoint = ep_name
-                                            if _has_hd_ig_pic(user_obj):
-                                                break
-                                        else:
-                                            default_avatar_seen = True
-                                            trace_steps.append(f"{ep_name}=200:default_avatar")
-                                    else:
-                                        trace_steps.append(f"{ep_name}=200:{_summarize_ig_api_reason(info_res)}")
-                            else:
-                                trace_steps.append(f"{ep_name}={info_res.status_code}:{_summarize_ig_api_reason(info_res)}")
-                        except (CurlRequestsError, ValueError) as exc:
-                            last_proxy_error = f"{ep_name}:{type(exc).__name__}"
-                            trace_steps.append(f"{ep_name}=err:{type(exc).__name__}")
-                            print(f"[ig-dp] req_err user={username} proxy={proxy_label} ep={ep_name} err={exc}")
-                            continue
 
                 if not user_obj:
                     if search_user_fallback and _pick_best_ig_dp(search_user_fallback):
