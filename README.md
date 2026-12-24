@@ -3,8 +3,8 @@
 Standalone FastAPI + `yt-dlp` + `FFmpeg` service for extracting and muxing media downloads for **Facebook**, **YouTube**, **Instagram**, and **TikTok**.
 
 - **Progressive streams** (TikTok, SD MP4, audio-only M4A) are returned as direct CDN URLs (or proxied via `/api/proxy` for YouTube so IP-locked `googlevideo.com` URLs match the extraction proxy IP).
-- **High-quality DASH / adaptive streams** (Facebook, YouTube, & Instagram 480p/720p/1080p/2K/4K where video and audio are separate streams) are automatically merged with **FFmpeg** via `/api/merge` so high-quality downloads always include audio.
-- **YouTube-Only Proxy Rotation**: Facebook, Instagram, and TikTok run directly without proxies; YouTube automatically uses `YTDLP_YOUTUBE_PROXIES` (or `youtube_proxies.txt`) with sticky session binding and failover.
+- **High-quality DASH / adaptive streams** (Facebook, YouTube, & Instagram 480p/720p/1080p/2K/4K where video and audio are separate streams) are automatically merged with **FFmpeg** via `/api/merge` so high-quality download always include audio.
+- **YouTube-Only Proxy Rotation**: Facebook, Instagram,and TikTok run directly without proxies; YouTube automatically uses `YTDLP_YOUTUBE_PROXIES` (or `youtube_proxies.txt`) with sticky session binding and failover.
 
 ## Endpoints
 
@@ -15,7 +15,7 @@ Standalone FastAPI + `yt-dlp` + `FFmpeg` service for extracting and muxing media
 
 ## Deploy on Altare.gg / Docker VPS
 
-### Options 1: Altare.gg (Docker / Always Free Plan)
+### Option 1: Altare.gg (Docker / Always Free Plan)
 1. Deploy the `/ytdlp-backend` directory using the included `Dockerfile` (which installs Python 3.12, `FFmpeg`, `Node.js`, and `uvicorn`).
 2. Add Environment Variables on Altare.gg:
    - `YTDLP_API_SECRET`: Any strong secret string (must match `YTDLP_API_SECRET` in your Next.js app).
@@ -23,7 +23,7 @@ Standalone FastAPI + `yt-dlp` + `FFmpeg` service for extracting and muxing media
    - `YTDLP_COOKIES_B64` *(optional)*: Base64-encoded `cookies.txt` if needed.
 3. Verify `https://savevibe-api.go.altare.global/health` returns `"ffmpeg_installed": true`, `"node_installed": true`, and `"youtube_enabled": true`.
 
-### Option 2: Self-Hosted Docker VPS
+### Options 2: Self-Hosted Docker VPS
 Copy all files inside `/ytdlp-backend` to a separate GitHub repo or VPS and run:
 
 ```bash
