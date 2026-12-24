@@ -15,7 +15,7 @@ Standalone FastAPI + `yt-dlp` + `FFmpeg` service for extracting and muxing media
 
 ## Deploy on Altare.gg / Docker VPS
 
-### Option 1: Altare.gg (Docker / Always Free Plan)
+### Options 1: Altare.gg (Docker / Always Free Plan)
 1. Deploy the `/ytdlp-backend` directory using the included `Dockerfile` (which installs Python 3.12, `FFmpeg`, `Node.js`, and `uvicorn`).
 2. Add Environment Variables on Altare.gg:
    - `YTDLP_API_SECRET`: Any strong secret string (must match `YTDLP_API_SECRET` in your Next.js app).
