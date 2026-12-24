@@ -2955,45 +2955,114 @@ def _mask_proxy_for_log(proxy_url: Optional[str]) -> str:
         return "proxy"
 
 
+def _infer_ig_dp_dims_from_url(url_str: str) -> tuple[Optional[int], Optional[int]]:
+    match = re.search(r"(?:^|[/_])(?:s|p)(\d{2,4})x(\d{2,4})(?:[/_?]|$)", url_str)
+    if match:
+        w, h = int(match.group(1)), int(match.group(2))
+        if 16 <= w <= 4096 and 16 <= h <= 4096:
+            return w, h
+    return None, None
+
+
 def _pick_best_ig_dp(user: dict[str, Any]) -> Optional[dict[str, Any]]:
-    if bool(user.get("has_anonymous_profile_picture")):
+    if not isinstance(user, dict) or bool(user.get("has_anonymous_profile_picture")):
         return None
     candidates: list[dict[str, Any]] = []
-    hd_info = user.get("hd_profile_pic_url_info")
-    if isinstance(hd_info, dict) and isinstance(hd_info.get("url"), str) and _is_valid_real_ig_dp_url(hd_info["url"]):
+
+    def _add_candidate(url: str, w: Optional[int], h: Optional[int], source_rank: int) -> None:
+        if not _is_valid_real_ig_dp_url(url):
+            return
+        inf_w, inf_h = _infer_ig_dp_dims_from_url(url)
+        eff_w = w if (w and w > 0) else inf_w
+        eff_h = h if (h and h > 0) else inf_h
+        if eff_w and eff_h:
+            score = eff_w * eff_h
+        elif source_rank >= 3:
+            # Uncropped hd_profile_pic_url_info without sNxN resize path is full-size original (typically 1080x1080)
+            score = 1080 * 1080
+        elif source_rank == 2:
+            score = 480 * 480
+        else:
+            score = 150 * 150
         candidates.append({
-            "url": hd_info["url"],
-            "width": int(hd_info.get("width") or 0) or None,
-            "height": int(hd_info.get("height") or 0) or None,
+            "url": url,
+            "width": eff_w,
+            "height": eff_h,
+            "_score": score,
+            "_rank": source_rank,
         })
+
+    hd_info = user.get("hd_profile_pic_url_info")
+    if isinstance(hd_info, dict) and isinstance(hd_info.get("url"), str):
+        _add_candidate(
+            hd_info["url"],
+            int(hd_info.get("width") or 0) or None,
+            int(hd_info.get("height") or 0) or None,
+            source_rank=3,
+        )
     hd_versions = user.get("hd_profile_pic_versions")
     if isinstance(hd_versions, list):
-        valid_versions = [
-            v for v in hd_versions
-            if isinstance(v, dict) and isinstance(v.get("url"), str) and _is_valid_real_ig_dp_url(v["url"])
-        ]
-        valid_versions.sort(
-            key=lambda v: int(v.get("width") or 0) * int(v.get("height") or 0),
-            reverse=True,
-        )
-        for v in valid_versions:
-            candidates.append({
-                "url": v["url"],
-                "width": int(v.get("width") or 0) or None,
-                "height": int(v.get("height") or 0) or None,
-            })
-    for key in ("profile_pic_url_hd", "profile_pic_url"):
-        val = user.get(key)
-        if isinstance(val, str) and _is_valid_real_ig_dp_url(val):
-            candidates.append({"url": val, "width": None, "height": None})
+        for v in hd_versions:
+            if isinstance(v, dict) and isinstance(v.get("url"), str):
+                _add_candidate(
+                    v["url"],
+                    int(v.get("width") or 0) or None,
+                    int(v.get("height") or 0) or None,
+                    source_rank=3,
+                )
+    val_hd = user.get("profile_pic_url_hd")
+    if isinstance(val_hd, str):
+        _add_candidate(val_hd, None, None, source_rank=2)
+    val_std = user.get("profile_pic_url")
+    if isinstance(val_std, str):
+        _add_candidate(val_std, None, None, source_rank=1)
 
     if not candidates:
         return None
-    with_dims = [c for c in candidates if c.get("width") and c.get("height")]
-    if with_dims:
-        with_dims.sort(key=lambda c: (c["width"] or 0) * (c["height"] or 0), reverse=True)
-        return with_dims[0]
-    return candidates[0]
+    candidates.sort(key=lambda c: (c["_score"], c["_rank"]), reverse=True)
+    best = candidates[0]
+    return {"url": best["url"], "width": best["width"], "height": best["height"]}
+
+
+def _ig_dp_quality_score(user: Optional[dict[str, Any]]) -> int:
+    if not isinstance(user, dict):
+        return 0
+    best = _pick_best_ig_dp(user)
+    if not best:
+        return 0
+    if best.get("width") and best.get("height"):
+        return int(best["width"]) * int(best["height"])
+    if isinstance(user.get("hd_profile_pic_url_info"), dict) or isinstance(user.get("hd_profile_pic_versions"), list):
+        return 1080 * 1080
+    if user.get("profile_pic_url_hd"):
+        return 480 * 480
+    return 150 * 150
+
+
+def _merge_ig_user_metadata(primary: dict[str, Any], fallback: Optional[dict[str, Any]]) -> dict[str, Any]:
+    if not isinstance(fallback, dict):
+        return primary
+    merged = dict(primary)
+    for key in (
+        "username",
+        "full_name",
+        "biography",
+        "is_private",
+        "is_verified",
+        "edge_followed_by",
+        "edge_follow",
+        "edge_owner_to_timeline_media",
+        "follower_count",
+        "following_count",
+        "media_count",
+        "id",
+        "pk",
+    ):
+        cur = merged.get(key)
+        fb = fallback.get(key)
+        if fb is not None and (cur is None or cur == ""):
+            merged[key] = fb
+    return merged
 _IG_SCRIPT_JSON_RE = re.compile(
     r"""<script\b[^>]*type\s*=\s*["']application/json["'][^>]*>(.*?)</script>""",
     re.IGNORECASE | re.DOTALL,
@@ -3057,10 +3126,11 @@ def _extract_ig_meta_tags(page_html: str) -> dict[str, str]:
 
 
 def _find_ig_user_node_in_json(node: Any, target_lower: str) -> Optional[dict[str, Any]]:
-    """Recursively locate a user dict whose username strictly matches target_lower."""
+    """Recursively locate the highest-resolution user dict whose username strictly matches target_lower."""
     stack: list[Any] = [node]
     seen_ids: set[int] = set()
     best_match: Optional[dict[str, Any]] = None
+    best_score = -1
 
     while stack:
         curr = stack.pop()
@@ -3083,10 +3153,10 @@ def _find_ig_user_node_in_json(node: Any, target_lower: str) -> Optional[dict[st
                     )
                 )
                 if has_pic_key:
-                    if _pick_best_ig_dp(curr):
-                        if _has_hd_ig_pic(curr) or curr.get("profile_pic_url_hd"):
-                            return curr
-                        best_match = best_match or curr
+                    score = _ig_dp_quality_score(curr)
+                    if score > best_score:
+                        best_score = score
+                        best_match = curr
                     elif best_match is None:
                         best_match = curr
             for k, v in curr.items():
@@ -3130,7 +3200,9 @@ def _extract_ig_dp_from_html(page_html: str, username: str) -> Optional[dict[str
     snippet = page_html[:_IG_HTML_MAX_BYTES]
     target_lower = username.lower()
 
-    # 1. Strictly match target user node inside embedded application/json <script> tags
+    # 1. Strictly match target user node across ALL embedded application/json <script> tags and keep highest-res
+    best_script_user: Optional[dict[str, Any]] = None
+    best_script_score = -1
     for script_match in _IG_SCRIPT_JSON_RE.finditer(snippet):
         raw_json = script_match.group(1).strip()
         if not raw_json or target_lower not in raw_json.lower():
@@ -3141,7 +3213,14 @@ def _extract_ig_dp_from_html(page_html: str, username: str) -> Optional[dict[str
             continue
         matched_user = _find_ig_user_node_in_json(parsed_json, target_lower)
         if matched_user:
-            return matched_user
+            score = _ig_dp_quality_score(matched_user)
+            if score > best_script_score:
+                best_script_score = score
+                best_script_user = matched_user
+            if _has_hd_ig_pic(matched_user):
+                return matched_user
+    if best_script_user and best_script_score > 0:
+        return best_script_user
 
     # 2. Target-scoped window regex around exact "username":"<target>" (never matches PolarisViewer)
     uname_re = re.compile(
@@ -3149,6 +3228,7 @@ def _extract_ig_dp_from_html(page_html: str, username: str) -> Optional[dict[str
         re.IGNORECASE,
     )
     pic_url: Optional[str] = None
+    best_regex_score = -1
     for u_match in uname_re.finditer(snippet):
         win_start = max(0, u_match.start() - 1200)
         win_end = min(len(snippet), u_match.end() + 2500)
@@ -3164,18 +3244,21 @@ def _extract_ig_dp_from_html(page_html: str, username: str) -> Optional[dict[str
             window = window[: max(0, rel_pos + len(u_match.group(0))) + next_u.start()]
 
         if re.search(r'\\?"has_anonymous_profile_picture\\?"\s*:\s*true', window, re.IGNORECASE):
-            return {
-                "username": username,
-                "has_anonymous_profile_picture": True,
-            }
-        for pattern in (_IG_JSON_HD_PIC_RE, _IG_JSON_HD_INFO_RE, _IG_JSON_PIC_RE):
+            if best_regex_score < 0:
+                best_script_user = {"username": username, "has_anonymous_profile_picture": True}
+            continue
+        for idx_p, pattern in enumerate((_IG_JSON_HD_PIC_RE, _IG_JSON_HD_INFO_RE, _IG_JSON_PIC_RE)):
             match = pattern.search(window)
             if match:
                 candidate = _unescape_ig_url(match.group(1))
                 if _is_valid_real_ig_dp_url(candidate):
-                    pic_url = candidate
+                    inf_w, inf_h = _infer_ig_dp_dims_from_url(candidate)
+                    cand_score = (inf_w * inf_h) if (inf_w and inf_h) else (1080 * 1080 if idx_p == 1 else (480 * 480 if idx_p == 0 else 150 * 150))
+                    if cand_score > best_regex_score:
+                        best_regex_score = cand_score
+                        pic_url = candidate
                     break
-        if pic_url:
+        if best_regex_score >= 640 * 640:
             break
 
     # 3. OpenGraph meta fallback ONLY when og:title / og:url confirms the page belongs to @username
@@ -3191,7 +3274,7 @@ def _extract_ig_dp_from_html(page_html: str, username: str) -> Optional[dict[str
                 break
 
     if not pic_url:
-        return None
+        return best_script_user
 
     full_name = ""
     og_title = meta_tags.get("og:title", "")
@@ -3212,10 +3295,15 @@ def _extract_ig_dp_from_html(page_html: str, username: str) -> Optional[dict[str
     }
 
 
+_IG_ANDROID_UA = (
+    "Instagram 317.0.0.34.109 Android "
+    "(33/13; 420dpi; 1080x2400; samsung; SM-S918B; dm3q; qcom; en_US; 567890123)"
+)
 _IG_CRAWLER_UA = "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)"
 _IG_JSON_UID_PATTERNS = (
     re.compile(r'\\?"profile_id\\?"\s*:\s*\\?"(\d{4,20})\\?"'),
     re.compile(r'\\?"target_id\\?"\s*:\s*\\?"(\d{4,20})\\?"'),
+    re.compile(r'\\?"user_id\\?"\s*:\s*\\?"(\d{4,20})\\?"'),
     re.compile(r'"profilePage_(\d{4,20})"'),
 )
 
@@ -3298,20 +3386,27 @@ def _response_body_looks_like_login(body: dict[str, Any]) -> bool:
 def _has_hd_ig_pic(user: Optional[dict[str, Any]]) -> bool:
     if not isinstance(user, dict) or bool(user.get("has_anonymous_profile_picture")):
         return False
+    best = _pick_best_ig_dp(user)
+    if not best:
+        return False
+    if best.get("width") and best.get("height"):
+        return int(best["width"]) >= 640 and int(best["height"]) >= 640
     hd_info = user.get("hd_profile_pic_url_info")
     if isinstance(hd_info, dict) and isinstance(hd_info.get("url"), str) and _is_valid_real_ig_dp_url(hd_info["url"]):
-        return True
+        inf_w, _ = _infer_ig_dp_dims_from_url(hd_info["url"])
+        return inf_w is None or inf_w >= 640
     hd_versions = user.get("hd_profile_pic_versions")
-    if isinstance(hd_versions, list) and any(
-        isinstance(v, dict) and isinstance(v.get("url"), str) and _is_valid_real_ig_dp_url(v["url"])
-        for v in hd_versions
-    ):
-        return True
+    if isinstance(hd_versions, list):
+        for v in hd_versions:
+            if isinstance(v, dict) and isinstance(v.get("url"), str) and _is_valid_real_ig_dp_url(v["url"]):
+                w = int(v.get("width") or 0)
+                if w >= 640:
+                    return True
     return False
 
 
 async def _fetch_ig_profile_with_safe_redirects(
-    client: curl_requests.AsyncSession,
+    client: Any,
     initial_url: str,
     headers: dict[str, str],
     max_redirects: int = 4,
@@ -3336,6 +3431,108 @@ async def _fetch_ig_profile_with_safe_redirects(
             continue
         return res, current_url
     raise ValueError("Too many redirects from Instagram.")
+
+
+async def _fetch_ig_mobile_api_user(
+    *,
+    proxy_url: Optional[str],
+    endpoints: list[tuple[str, str]],
+    cookie_header: str,
+    csrf: Optional[str],
+    target_lower: str,
+) -> tuple[Optional[dict[str, Any]], str, int, bool, bool, bool]:
+    """
+    Query Instagram's mobile i.instagram.com endpoints using a clean httpx client
+    WITHOUT Chrome impersonation/sec-ch-ua headers so i.instagram.com returns
+    full 1080x1080 hd_profile_pic_url_info instead of web-capped 320x320 thumbnails.
+    """
+    base_mobile_headers = {
+        "User-Agent": _IG_ANDROID_UA,
+        "Accept": "*/*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "X-IG-Connection-Type": "WIFI",
+        "X-IG-Capabilities": "3brTv10=",
+    }
+    header_variants: list[tuple[str, dict[str, str]]] = []
+    if cookie_header:
+        h_android = {**base_mobile_headers, "x-ig-app-id": "567067343352427", "Cookie": cookie_header}
+        if csrf:
+            h_android["X-CSRFToken"] = csrf
+        header_variants.append(("android_cookie", h_android))
+
+        h_webid = {**base_mobile_headers, "x-ig-app-id": "936619743392459", "Cookie": cookie_header}
+        if csrf:
+            h_webid["X-CSRFToken"] = csrf
+        header_variants.append(("webid_cookie", h_webid))
+
+    header_variants.append(("anon_mobile", {**base_mobile_headers, "x-ig-app-id": "567067343352427"}))
+
+    best_user: Optional[dict[str, Any]] = None
+    best_ep = "none"
+    best_score = 0
+    last_status = 0
+    hit_429 = False
+    saw_login = False
+    saw_default = False
+
+    timeout_cfg = httpx.Timeout(connect=5.0, read=7.0, write=5.0, pool=5.0)
+    async with httpx.AsyncClient(
+        proxy=proxy_url,
+        timeout=timeout_cfg,
+        follow_redirects=False,
+        verify=True,
+    ) as m_client:
+        for ep_name, ep_url in endpoints:
+            if hit_429 or _has_hd_ig_pic(best_user):
+                break
+            for _, m_headers in header_variants:
+                try:
+                    res = await m_client.get(ep_url, headers=m_headers)
+                    last_status = res.status_code
+                    if res.status_code == 429:
+                        hit_429 = True
+                        break
+                    if res.status_code == 404:
+                        break
+                    if res.status_code in (401, 403):
+                        saw_login = True
+                        continue
+                    if 300 <= res.status_code < 400:
+                        loc = res.headers.get("location") or ""
+                        if _is_login_wall_url(loc):
+                            saw_login = True
+                        continue
+                    if res.status_code != 200:
+                        continue
+                    ctype = (res.headers.get("content-type") or "").lower()
+                    if "json" not in ctype:
+                        continue
+                    body = res.json()
+                    if not isinstance(body, dict):
+                        continue
+                    if _response_body_looks_like_login(body):
+                        saw_login = True
+                        continue
+                    info_user = body.get("user")
+                    if not isinstance(info_user, dict):
+                        continue
+                    i_uname = info_user.get("username")
+                    if isinstance(i_uname, str) and i_uname.strip() and i_uname.strip().lower() != target_lower:
+                        continue
+                    if _pick_best_ig_dp(info_user):
+                        score = _ig_dp_quality_score(info_user)
+                        if score > best_score:
+                            best_score = score
+                            best_user = info_user
+                            best_ep = ep_name
+                        if _has_hd_ig_pic(info_user):
+                            return best_user, best_ep, last_status, hit_429, saw_login, saw_default
+                    else:
+                        saw_default = True
+                except Exception:
+                    continue
+
+    return best_user, best_ep, last_status, hit_429, saw_login, saw_default
 
 
 @app.post("/api/instagram-dp", dependencies=[Depends(verify_api_key)])
@@ -3661,7 +3858,51 @@ async def fetch_instagram_dp(request: Request, payload: InstagramDpRequest):
                             last_proxy_error = f"{ep_name}:{type(exc).__name__}"
                             print(f"[ig-dp] req_err user={username} proxy={proxy_label} ep={ep_name} err={exc}")
 
-                # Step 4: Full HD /users/{user_id}/info/ lookup for 1080p+ hd_profile_pic_url_info, bio & stats
+                # Step 4: Full HD mobile + web /users/{user_id}/info/ & /users/{username}/usernameinfo/
+                # Prefer clean non-Chrome mobile client for i.instagram.com first so we get 1080x1080 hd_profile_pic_url_info,
+                # and NEVER let a lower-resolution response overwrite a higher-resolution user_obj.
+                if not _has_hd_ig_pic(user_obj) and not proxy_hit_429:
+                    mobile_endpoints: list[tuple[str, str]] = []
+                    if discovered_user_id:
+                        mobile_endpoints.append(
+                            ("i_user_info", f"https://i.instagram.com/api/v1/users/{discovered_user_id}/info/")
+                        )
+                    else:
+                        mobile_endpoints.append(
+                            ("i_username_info", f"https://i.instagram.com/api/v1/users/{quote(username)}/usernameinfo/")
+                        )
+
+                    try:
+                        m_user, m_ep, m_status, m_429, m_login, m_default = await _fetch_ig_mobile_api_user(
+                            proxy_url=candidate_proxy,
+                            endpoints=mobile_endpoints,
+                            cookie_header=cookie_header,
+                            csrf=csrf,
+                            target_lower=target_lower,
+                        )
+                        if m_status:
+                            last_status = m_status
+                            last_endpoint = m_ep if m_ep != "none" else mobile_endpoints[0][0]
+                        if m_429:
+                            rate_limited = True
+                            proxy_hit_429 = True
+                        if m_login and not m_user:
+                            login_required = True
+                        if m_default:
+                            default_avatar_seen = True
+                        if m_user:
+                            if meta_user_holder is None:
+                                meta_user_holder = m_user
+                            m_uid = m_user.get("pk") or m_user.get("id")
+                            if m_uid is not None and str(m_uid).isdigit() and not discovered_user_id:
+                                discovered_user_id = str(m_uid)
+                            if _ig_dp_quality_score(m_user) > _ig_dp_quality_score(user_obj):
+                                user_obj = _merge_ig_user_metadata(m_user, user_obj or meta_user_holder)
+                                winning_endpoint = m_ep
+                    except Exception as exc:
+                        last_proxy_error = f"i_mobile:{type(exc).__name__}"
+                        print(f"[ig-dp] req_err user={username} proxy={proxy_label} ep=i_mobile err={exc}")
+
                 if discovered_user_id and not _has_hd_ig_pic(user_obj) and not proxy_hit_429:
                     info_endpoints = (
                         (
@@ -3670,7 +3911,7 @@ async def fetch_instagram_dp(request: Request, payload: InstagramDpRequest):
                             web_headers,
                         ),
                         (
-                            "i_user_info",
+                            "i_user_info_web",
                             f"https://i.instagram.com/api/v1/users/{discovered_user_id}/info/",
                             mobile_web_headers,
                         ),
@@ -3703,9 +3944,11 @@ async def fetch_instagram_dp(request: Request, payload: InstagramDpRequest):
                                         if meta_user_holder is None:
                                             meta_user_holder = info_user
                                         if _pick_best_ig_dp(info_user):
-                                            user_obj = info_user
-                                            winning_endpoint = ep_name
-                                            break
+                                            if _ig_dp_quality_score(info_user) > _ig_dp_quality_score(user_obj):
+                                                user_obj = _merge_ig_user_metadata(info_user, user_obj or meta_user_holder)
+                                                winning_endpoint = ep_name
+                                            if _has_hd_ig_pic(user_obj):
+                                                break
                                         else:
                                             default_avatar_seen = True
                         except (CurlRequestsError, ValueError) as exc:
@@ -3722,6 +3965,7 @@ async def fetch_instagram_dp(request: Request, payload: InstagramDpRequest):
                         winning_endpoint = html_winning_ep
 
                 if user_obj:
+                    user_obj = _merge_ig_user_metadata(user_obj, meta_user_holder)
                     http_404 = False
                     page_missing = False
                     soft_user_null = False
