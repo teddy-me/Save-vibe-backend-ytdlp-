@@ -3,7 +3,7 @@
 Standalone FastAPI + `yt-dlp` + `FFmpeg` service for extracting and muxing media downloads for **Facebook**, **YouTube**, **Instagram**, and **TikTok**.
 
 - **Progressive streams** (TikTok, SD MP4, audio-only M4A) are returned as direct CDN URLs (or proxied via `/api/proxy` for YouTube so IP-locked `googlevideo.com` URLs match the extraction proxy IP).
-- **High-quality DASH / adaptive streams** (Facebook, YouTube, & Instagram 480p/720p/1080p/2K/4K where video and audio are separate streams) are automatically merged with **FFmpeg** via `/api/merge` so high-quality download always include audio.
+- **High-quality DASH / adaptive stream** (Facebook, YouTube, & Instagram 480p/720p/1080p/2K/4K where video and audio are separate streams) are automatically merged with **FFmpeg** via `/api/merge` so high-quality download always include audio.
 - **YouTube-Only Proxy Rotation**: Facebook, Instagram,and TikTok run directly without proxies; YouTube automatically uses `YTDLP_YOUTUBE_PROXIES` (or `youtube_proxies.txt`) with sticky session binding and failover.
 
 ## Endpoints
