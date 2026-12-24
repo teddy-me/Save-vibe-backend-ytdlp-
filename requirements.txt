@@ -4,3 +4,4 @@ yt-dlp[default]>=2025.1.0
 httpx[socks]==0.28.1
 cachetools==5.5.0
 pydantic==2.10.3
+curl-cffi>=0.7.4
