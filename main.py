@@ -2903,7 +2903,7 @@ def _is_allowed_instagram_cdn_url(raw_url: str) -> bool:
         host = (parsed.hostname or "").lower().rstrip(".")
         return any(
             _is_allowed_host_or_subdomain(host, d)
-            for d in ("cdninstagram.com", "fbcdn.net", "instagram.com")
+            for d in ("cdninstagram.com", "fbcdn.net")
         )
     except Exception:
         return False
@@ -2917,10 +2917,13 @@ def _is_login_wall_url(url_str: str) -> bool:
 _IG_HTML_MAX_BYTES = 2 * 1024 * 1024
 _IG_DEFAULT_AVATAR_MARKERS = (
     "/rsrc.php/",
+    "/static/images/",
     "instagram_logo",
     "44884218_345707102825519",
+    "464760996_1254146839119862",
     "default_profile",
     "anonymous_profile",
+    "ig_cache_key=anonymous",
 )
 
 
@@ -2991,6 +2994,10 @@ def _pick_best_ig_dp(user: dict[str, Any]) -> Optional[dict[str, Any]]:
         with_dims.sort(key=lambda c: (c["width"] or 0) * (c["height"] or 0), reverse=True)
         return with_dims[0]
     return candidates[0]
+_IG_SCRIPT_JSON_RE = re.compile(
+    r"""<script\b[^>]*type\s*=\s*["']application/json["'][^>]*>(.*?)</script>""",
+    re.IGNORECASE | re.DOTALL,
+)
 _IG_META_TAG_RE = re.compile(r"<meta\s+[^>]{1,600}>", re.IGNORECASE)
 _IG_META_PROP_RE = re.compile(
     r"""(?:property|name)\s*=\s*["']([^"']{1,64})["']""", re.IGNORECASE
@@ -3041,7 +3048,7 @@ def _extract_ig_meta_tags(page_html: str) -> dict[str, str]:
         if not prop_m:
             continue
         prop_name = prop_m.group(1).strip().lower()
-        if prop_name not in ("og:image", "og:title", "twitter:image"):
+        if prop_name not in ("og:image", "og:title", "og:url", "twitter:image", "description"):
             continue
         content_m = _IG_META_CONTENT_RE.search(tag)
         if content_m and prop_name not in tags:
@@ -3049,22 +3056,131 @@ def _extract_ig_meta_tags(page_html: str) -> dict[str, str]:
     return tags
 
 
+def _find_ig_user_node_in_json(node: Any, target_lower: str) -> Optional[dict[str, Any]]:
+    """Recursively locate a user dict whose username strictly matches target_lower."""
+    stack: list[Any] = [node]
+    seen_ids: set[int] = set()
+    best_match: Optional[dict[str, Any]] = None
+
+    while stack:
+        curr = stack.pop()
+        obj_id = id(curr)
+        if obj_id in seen_ids:
+            continue
+        seen_ids.add(obj_id)
+
+        if isinstance(curr, dict):
+            uname = curr.get("username")
+            if isinstance(uname, str) and uname.strip().lower() == target_lower:
+                has_pic_key = any(
+                    k in curr
+                    for k in (
+                        "hd_profile_pic_url_info",
+                        "hd_profile_pic_versions",
+                        "profile_pic_url_hd",
+                        "profile_pic_url",
+                        "has_anonymous_profile_picture",
+                    )
+                )
+                if has_pic_key:
+                    if _pick_best_ig_dp(curr):
+                        if _has_hd_ig_pic(curr) or curr.get("profile_pic_url_hd"):
+                            return curr
+                        best_match = best_match or curr
+                    elif best_match is None:
+                        best_match = curr
+            for k, v in curr.items():
+                # Skip viewer/logged-in user objects unless their username actually matched above
+                if k in ("viewer", "PolarisViewer", "CurrentUserInitialData"):
+                    continue
+                if isinstance(v, (dict, list)):
+                    stack.append(v)
+        elif isinstance(curr, list):
+            for item in curr:
+                if isinstance(item, (dict, list)):
+                    stack.append(item)
+    return best_match
+
+
+def _meta_tags_confirm_target_user(meta_tags: dict[str, str], username: str) -> bool:
+    target_lower = username.lower()
+    og_title = (meta_tags.get("og:title") or "").strip().lower()
+    og_url = (meta_tags.get("og:url") or "").strip().lower()
+    desc = (meta_tags.get("description") or "").strip().lower()
+
+    if og_title in ("instagram", "login", "login • instagram"):
+        return False
+    if f"(@{target_lower})" in og_title or f"@{target_lower}" in og_title:
+        return True
+    if f"@{target_lower}" in desc:
+        return True
+    if og_url:
+        try:
+            segs = [s for s in urlparse(og_url).path.split("/") if s]
+            if segs and segs[0].lstrip("@").lower() == target_lower:
+                return True
+        except Exception:
+            pass
+    return False
+
+
 def _extract_ig_dp_from_html(page_html: str, username: str) -> Optional[dict[str, Any]]:
     if not page_html:
         return None
     snippet = page_html[:_IG_HTML_MAX_BYTES]
+    target_lower = username.lower()
 
+    # 1. Strictly match target user node inside embedded application/json <script> tags
+    for script_match in _IG_SCRIPT_JSON_RE.finditer(snippet):
+        raw_json = script_match.group(1).strip()
+        if not raw_json or target_lower not in raw_json.lower():
+            continue
+        try:
+            parsed_json = json.loads(raw_json)
+        except Exception:
+            continue
+        matched_user = _find_ig_user_node_in_json(parsed_json, target_lower)
+        if matched_user:
+            return matched_user
+
+    # 2. Target-scoped window regex around exact "username":"<target>" (never matches PolarisViewer)
+    uname_re = re.compile(
+        r'\\?"username\\?"\s*:\s*\\?"' + re.escape(username) + r'\\?"',
+        re.IGNORECASE,
+    )
     pic_url: Optional[str] = None
-    for pattern in (_IG_JSON_HD_PIC_RE, _IG_JSON_HD_INFO_RE, _IG_JSON_PIC_RE):
-        match = pattern.search(snippet)
-        if match:
-            candidate = _unescape_ig_url(match.group(1))
-            if _is_valid_real_ig_dp_url(candidate):
-                pic_url = candidate
-                break
+    for u_match in uname_re.finditer(snippet):
+        win_start = max(0, u_match.start() - 1200)
+        win_end = min(len(snippet), u_match.end() + 2500)
+        window = snippet[win_start:win_end]
+        # Avoid bleeding into a neighboring user's JSON block
+        rel_pos = u_match.start() - win_start
+        prev_u = list(re.finditer(r'\\?"username\\?"\s*:', window[:rel_pos]))
+        if prev_u:
+            window = window[prev_u[-1].end():]
+            rel_pos = len(window) - (win_end - u_match.start())
+        next_u = re.search(r'\\?"username\\?"\s*:', window[max(0, rel_pos + len(u_match.group(0))):])
+        if next_u:
+            window = window[: max(0, rel_pos + len(u_match.group(0))) + next_u.start()]
 
+        if re.search(r'\\?"has_anonymous_profile_picture\\?"\s*:\s*true', window, re.IGNORECASE):
+            return {
+                "username": username,
+                "has_anonymous_profile_picture": True,
+            }
+        for pattern in (_IG_JSON_HD_PIC_RE, _IG_JSON_HD_INFO_RE, _IG_JSON_PIC_RE):
+            match = pattern.search(window)
+            if match:
+                candidate = _unescape_ig_url(match.group(1))
+                if _is_valid_real_ig_dp_url(candidate):
+                    pic_url = candidate
+                    break
+        if pic_url:
+            break
+
+    # 3. OpenGraph meta fallback ONLY when og:title / og:url confirms the page belongs to @username
     meta_tags = _extract_ig_meta_tags(snippet)
-    if not pic_url:
+    if not pic_url and _meta_tags_confirm_target_user(meta_tags, username):
         for meta_key in ("og:image", "twitter:image"):
             raw_meta_url = meta_tags.get(meta_key)
             if not raw_meta_url:
@@ -3096,10 +3212,7 @@ def _extract_ig_dp_from_html(page_html: str, username: str) -> Optional[dict[str
     }
 
 
-_IG_ANDROID_UA = (
-    "Instagram 317.0.0.34.109 Android "
-    "(33/13; 420dpi; 1080x2400; samsung; SM-S918B; dm3q; qcom; en_US; 567890123)"
-)
+_IG_CRAWLER_UA = "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)"
 _IG_JSON_UID_PATTERNS = (
     re.compile(r'\\?"profile_id\\?"\s*:\s*\\?"(\d{4,20})\\?"'),
     re.compile(r'\\?"target_id\\?"\s*:\s*\\?"(\d{4,20})\\?"'),
@@ -3118,13 +3231,15 @@ def _extract_ig_user_id_from_html(page_html: str) -> Optional[str]:
     return None
 
 
-def _html_looks_like_login_wall(page_html: str) -> bool:
+def _html_looks_like_login_wall(page_html: str, username: Optional[str] = None) -> bool:
     if not page_html:
         return False
     lower = page_html[:_IG_HTML_MAX_BYTES].lower()
-    if "<title>login" in lower or "<title>instagram</title>" in lower and "loginform" in lower:
+    if "<title>login" in lower or ("<title>instagram</title>" in lower and "loginform" in lower):
         return True
-    if "accounts/login/?next=" in lower and "profile_pic_url" not in lower and "og:image" not in lower:
+    if "accounts/login/?next=" in lower and (not username or f"@{username.lower()}" not in lower):
+        return True
+    if "<title>instagram</title>" in lower and username and f"@{username.lower()}" not in lower and "profile_id" not in lower and "profilepage_" not in lower:
         return True
     return False
 
@@ -3280,9 +3395,11 @@ async def fetch_instagram_dp(request: Request, payload: InstagramDpRequest):
 
     # Let curl_cffi(impersonate="chrome") supply its own matched Chrome User-Agent & sec-ch-ua
     # unless an explicit custom UA was configured in Admin settings.
-    # Always keep Android UA for i.instagram.com so a desktop UA never triggers mismatch/checkpointing.
+    # Keep consistent Web/Chrome headers across both www.instagram.com and i.instagram.com when sending
+    # web session cookies so Chrome TLS + headers + cookies never trigger a useragent mismatch.
     web_headers: dict[str, str] = {
         "x-ig-app-id": "936619743392459",
+        "X-IG-WWW-Claim": "0",
         "Accept": "*/*",
         "Accept-Language": "en-US,en;q=0.9",
         "X-ASBD-ID": "129477",
@@ -3293,12 +3410,17 @@ async def fetch_instagram_dp(request: Request, payload: InstagramDpRequest):
         "Sec-Fetch-Mode": "cors",
         "Sec-Fetch-Site": "same-origin",
     }
-    mobile_headers: dict[str, str] = {
-        "User-Agent": _IG_ANDROID_UA,
+    mobile_web_headers: dict[str, str] = {
         "x-ig-app-id": "936619743392459",
+        "X-IG-WWW-Claim": "0",
         "Accept": "*/*",
         "Accept-Language": "en-US,en;q=0.9",
         "X-ASBD-ID": "129477",
+        "Origin": "https://www.instagram.com",
+        "Referer": "https://www.instagram.com/",
+        "Sec-Fetch-Dest": "empty",
+        "Sec-Fetch-Mode": "cors",
+        "Sec-Fetch-Site": "same-site",
     }
     html_headers: dict[str, str] = {
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
@@ -3308,16 +3430,24 @@ async def fetch_instagram_dp(request: Request, payload: InstagramDpRequest):
         "Sec-Fetch-Site": "none",
         "Upgrade-Insecure-Requests": "1",
     }
+    public_html_headers: dict[str, str] = dict(html_headers)
+    crawler_html_headers: dict[str, str] = {
+        "User-Agent": _IG_CRAWLER_UA,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
     if custom_ua:
         web_headers["User-Agent"] = custom_ua
+        mobile_web_headers["User-Agent"] = custom_ua
         html_headers["User-Agent"] = custom_ua
+        public_html_headers["User-Agent"] = custom_ua
     if cookie_header:
         web_headers["Cookie"] = cookie_header
-        mobile_headers["Cookie"] = cookie_header
+        mobile_web_headers["Cookie"] = cookie_header
         html_headers["Cookie"] = cookie_header
     if csrf:
         web_headers["X-CSRFToken"] = csrf
-        mobile_headers["X-CSRFToken"] = csrf
+        mobile_web_headers["X-CSRFToken"] = csrf
 
     profile_page_url = f"https://www.instagram.com/{quote(username)}/"
     profile_endpoints = (
@@ -3329,7 +3459,7 @@ async def fetch_instagram_dp(request: Request, payload: InstagramDpRequest):
         (
             "i_web_profile_info",
             f"https://i.instagram.com/api/v1/users/web_profile_info/?username={quote(username)}",
-            mobile_headers,
+            mobile_web_headers,
         ),
     )
     topsearch_url = f"https://www.instagram.com/web/search/topsearch/?context=blended&query={quote(username)}"
@@ -3351,6 +3481,7 @@ async def fetch_instagram_dp(request: Request, payload: InstagramDpRequest):
     last_status = 0
     last_endpoint = "none"
     last_proxy_error = ""
+    target_lower = username.lower()
 
     for candidate_proxy in proxy_candidates:
         proxy_label = _mask_proxy_for_log(candidate_proxy)
@@ -3366,7 +3497,7 @@ async def fetch_instagram_dp(request: Request, payload: InstagramDpRequest):
             async with curl_requests.AsyncSession(**session_kwargs) as client:
                 proxy_hit_429 = False
 
-                # Step 1: web_profile_info (www + mobile i.instagram.com)
+                # Step 1: web_profile_info (www + i.instagram.com)
                 for ep_name, endpoint, ep_headers in profile_endpoints:
                     try:
                         res, final_url = await _fetch_ig_profile_with_safe_redirects(
@@ -3407,6 +3538,9 @@ async def fetch_instagram_dp(request: Request, payload: InstagramDpRequest):
                                 continue
                             if isinstance(data_part["user"], dict):
                                 candidate_user = data_part["user"]
+                                c_uname = candidate_user.get("username")
+                                if isinstance(c_uname, str) and c_uname.strip() and c_uname.strip().lower() != target_lower:
+                                    continue
                                 uid_val = candidate_user.get("id") or candidate_user.get("pk")
                                 if uid_val is not None and str(uid_val).isdigit():
                                     discovered_user_id = str(uid_val)
@@ -3444,7 +3578,6 @@ async def fetch_instagram_dp(request: Request, payload: InstagramDpRequest):
                                 else:
                                     users_list = ts_body.get("users")
                                     if isinstance(users_list, list):
-                                        target_lower = username.lower()
                                         for entry in users_list:
                                             u = entry.get("user") if isinstance(entry, dict) else None
                                             if (
@@ -3466,50 +3599,80 @@ async def fetch_instagram_dp(request: Request, payload: InstagramDpRequest):
                         last_proxy_error = f"topsearch:{type(exc).__name__}"
                         print(f"[ig-dp] req_err user={username} proxy={proxy_label} ep=topsearch err={exc}")
 
-                # Step 3: Public profile HTML fallback (extracts profile pic, full name & user_id)
+                # Step 3: Profile HTML fallback (authenticated first, then unauthenticated public/crawler HTML
+                # since logged-in HTML often omits SSR profile metadata while public/crawler HTML includes og:image)
+                html_winning_ep = "html_profile"
                 if not user_obj and not discovered_user_id and not proxy_hit_429:
-                    try:
-                        html_res, html_final_url = await _fetch_ig_profile_with_safe_redirects(
-                            client, profile_page_url, html_headers
-                        )
-                        last_status = html_res.status_code
-                        last_endpoint = "html_profile"
-                        if html_res.status_code == 429:
-                            rate_limited = True
-                            proxy_hit_429 = True
-                        elif _is_login_wall_url(html_final_url):
-                            login_required = True
-                        elif html_res.status_code == 404:
-                            page_missing = True
-                        elif html_res.status_code == 200:
-                            page_text = html_res.text or ""
-                            fallback_user = _extract_ig_dp_from_html(page_text, username)
-                            if fallback_user and _pick_best_ig_dp(fallback_user):
-                                html_user_fallback = fallback_user
-                            uid_from_html = _extract_ig_user_id_from_html(page_text)
-                            if uid_from_html:
-                                discovered_user_id = uid_from_html
-                            if not fallback_user and not uid_from_html:
-                                if _html_looks_like_page_missing(page_text):
-                                    page_missing = True
-                                elif _html_looks_like_login_wall(page_text):
+                    html_attempts: list[tuple[str, dict[str, str]]] = []
+                    if cookie_header:
+                        html_attempts.append(("html_profile", html_headers))
+                    html_attempts.append(("html_public", public_html_headers))
+                    html_attempts.append(("html_crawler", crawler_html_headers))
+
+                    for ep_name, ep_html_headers in html_attempts:
+                        if html_user_fallback and discovered_user_id:
+                            break
+                        if proxy_hit_429 or page_missing:
+                            break
+                        try:
+                            html_res, html_final_url = await _fetch_ig_profile_with_safe_redirects(
+                                client, profile_page_url, ep_html_headers
+                            )
+                            last_status = html_res.status_code
+                            last_endpoint = ep_name
+                            if html_res.status_code == 429:
+                                rate_limited = True
+                                proxy_hit_429 = True
+                                break
+                            if _is_login_wall_url(html_final_url):
+                                if ep_name == "html_profile":
                                     login_required = True
-                    except (CurlRequestsError, ValueError) as exc:
-                        last_proxy_error = f"html_profile:{type(exc).__name__}"
-                        print(f"[ig-dp] req_err user={username} proxy={proxy_label} ep=html_profile err={exc}")
+                                continue
+                            if html_res.status_code == 404:
+                                page_missing = True
+                                break
+                            if html_res.status_code == 200:
+                                page_text = html_res.text or ""
+                                fallback_user = _extract_ig_dp_from_html(page_text, username)
+                                if fallback_user:
+                                    if meta_user_holder is None:
+                                        meta_user_holder = fallback_user
+                                    if _pick_best_ig_dp(fallback_user):
+                                        if html_user_fallback is None:
+                                            html_user_fallback = fallback_user
+                                            html_winning_ep = ep_name
+                                    else:
+                                        default_avatar_seen = True
+                                    fb_uid = fallback_user.get("id") or fallback_user.get("pk")
+                                    if fb_uid is not None and str(fb_uid).isdigit() and not discovered_user_id:
+                                        discovered_user_id = str(fb_uid)
+                                uid_from_html = _extract_ig_user_id_from_html(page_text)
+                                if uid_from_html and not discovered_user_id:
+                                    discovered_user_id = uid_from_html
+                                if not fallback_user and not uid_from_html:
+                                    if _html_looks_like_page_missing(page_text):
+                                        page_missing = True
+                                        break
+                                    elif _html_looks_like_login_wall(page_text, username) and ep_name == "html_profile":
+                                        login_required = True
+                                if html_user_fallback and discovered_user_id:
+                                    break
+                        except (CurlRequestsError, ValueError) as exc:
+                            last_proxy_error = f"{ep_name}:{type(exc).__name__}"
+                            print(f"[ig-dp] req_err user={username} proxy={proxy_label} ep={ep_name} err={exc}")
 
                 # Step 4: Full HD /users/{user_id}/info/ lookup for 1080p+ hd_profile_pic_url_info, bio & stats
                 if discovered_user_id and not _has_hd_ig_pic(user_obj) and not proxy_hit_429:
                     info_endpoints = (
                         (
-                            "i_user_info",
-                            f"https://i.instagram.com/api/v1/users/{discovered_user_id}/info/",
-                            mobile_headers,
-                        ),
-                        (
                             "www_user_info",
                             f"https://www.instagram.com/api/v1/users/{discovered_user_id}/info/",
                             web_headers,
+                        ),
+                        (
+                            "i_user_info",
+                            f"https://i.instagram.com/api/v1/users/{discovered_user_id}/info/",
+                            mobile_web_headers,
                         ),
                     )
                     for ep_name, info_url, info_headers in info_endpoints:
@@ -3534,6 +3697,9 @@ async def fetch_instagram_dp(request: Request, payload: InstagramDpRequest):
                                         continue
                                     info_user = info_body.get("user")
                                     if isinstance(info_user, dict):
+                                        i_uname = info_user.get("username")
+                                        if isinstance(i_uname, str) and i_uname.strip() and i_uname.strip().lower() != target_lower:
+                                            continue
                                         if meta_user_holder is None:
                                             meta_user_holder = info_user
                                         if _pick_best_ig_dp(info_user):
@@ -3553,7 +3719,7 @@ async def fetch_instagram_dp(request: Request, payload: InstagramDpRequest):
                         winning_endpoint = "topsearch"
                     elif html_user_fallback and _pick_best_ig_dp(html_user_fallback):
                         user_obj = html_user_fallback
-                        winning_endpoint = "html_profile"
+                        winning_endpoint = html_winning_ep
 
                 if user_obj:
                     http_404 = False
