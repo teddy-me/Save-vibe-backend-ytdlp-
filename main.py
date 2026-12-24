@@ -3219,7 +3219,7 @@ def _extract_ig_dp_from_html(page_html: str, username: str) -> Optional[dict[str
                 best_script_user = matched_user
             if _has_hd_ig_pic(matched_user):
                 return matched_user
-    if best_script_user and best_script_score > 0:
+    if best_script_user and _has_hd_ig_pic(best_script_user):
         return best_script_user
 
     # 2. Target-scoped window regex around exact "username":"<target>" (never matches PolarisViewer)
@@ -3244,7 +3244,7 @@ def _extract_ig_dp_from_html(page_html: str, username: str) -> Optional[dict[str
             window = window[: max(0, rel_pos + len(u_match.group(0))) + next_u.start()]
 
         if re.search(r'\\?"has_anonymous_profile_picture\\?"\s*:\s*true', window, re.IGNORECASE):
-            if best_regex_score < 0:
+            if best_regex_score < 0 and best_script_user is None:
                 best_script_user = {"username": username, "has_anonymous_profile_picture": True}
             continue
         for idx_p, pattern in enumerate((_IG_JSON_HD_PIC_RE, _IG_JSON_HD_INFO_RE, _IG_JSON_PIC_RE)):
@@ -3261,19 +3261,39 @@ def _extract_ig_dp_from_html(page_html: str, username: str) -> Optional[dict[str
         if best_regex_score >= 640 * 640:
             break
 
-    # 3. OpenGraph meta fallback ONLY when og:title / og:url confirms the page belongs to @username
+    # 3. OpenGraph meta fallback whenever og:title / og:url confirms the page belongs to @username
+    # Always compare against any lower-res script/regex match (e.g. 150x150 JSON vs 320x320/640x640 og:image)
     meta_tags = _extract_ig_meta_tags(snippet)
-    if not pic_url and _meta_tags_confirm_target_user(meta_tags, username):
+    meta_pic_url: Optional[str] = None
+    meta_pic_score = -1
+    if _meta_tags_confirm_target_user(meta_tags, username):
         for meta_key in ("og:image", "twitter:image"):
             raw_meta_url = meta_tags.get(meta_key)
             if not raw_meta_url:
                 continue
             candidate = _unescape_ig_url(raw_meta_url)
             if _is_valid_real_ig_dp_url(candidate):
-                pic_url = candidate
+                inf_w, inf_h = _infer_ig_dp_dims_from_url(candidate)
+                # Unknown-dimension og:image on Instagram profile pages is typically larger than 150x150 thumbnails
+                cand_score = (inf_w * inf_h) if (inf_w and inf_h) else (320 * 320)
+                if cand_score > meta_pic_score:
+                    meta_pic_score = cand_score
+                    meta_pic_url = candidate
                 break
 
-    if not pic_url:
+    best_alt_url: Optional[str] = None
+    best_alt_score = -1
+    if pic_url and best_regex_score >= meta_pic_score:
+        best_alt_url = pic_url
+        best_alt_score = best_regex_score
+    elif meta_pic_url:
+        best_alt_url = meta_pic_url
+        best_alt_score = meta_pic_score
+
+    if best_script_user and best_script_score > 0 and best_script_score >= best_alt_score:
+        return best_script_user
+
+    if not best_alt_url:
         return best_script_user
 
     full_name = ""
@@ -3285,14 +3305,17 @@ def _extract_ig_dp_from_html(page_html: str, username: str) -> Optional[dict[str
         if title_part and title_part.lower() not in ("instagram", "login"):
             full_name = title_part
 
-    return {
+    alt_user: dict[str, Any] = {
         "username": username,
         "full_name": full_name,
         "biography": "",
         "is_private": False,
         "is_verified": False,
-        "profile_pic_url_hd": pic_url,
+        "profile_pic_url_hd": best_alt_url,
     }
+    if best_script_user:
+        return _merge_ig_user_metadata(alt_user, best_script_user)
+    return alt_user
 
 
 _IG_ANDROID_UA = (
@@ -3383,6 +3406,49 @@ def _response_body_looks_like_login(body: dict[str, Any]) -> bool:
     )
 
 
+def _summarize_ig_cookie_flags(cookie_map: dict[str, str]) -> str:
+    keys = ("sessionid", "csrftoken", "ds_user_id", "mid", "ig_did", "rur")
+    present = [k for k in keys if cookie_map.get(k)]
+    return f"n={len(cookie_map)}[{','.join(present) or 'none'}]"
+
+
+def _summarize_ig_api_reason(res: Any) -> str:
+    """Return a short non-secret diagnostic reason from an Instagram HTTP response."""
+    ctype = (res.headers.get("content-type") or "").lower()
+    if "json" not in ctype:
+        short_ct = ctype.split(";", 1)[0].strip() or "none"
+        return f"ct={short_ct[:24]}"
+    try:
+        body = res.json()
+    except Exception:
+        return "bad_json"
+    if not isinstance(body, dict):
+        return "json_non_dict"
+    msg = body.get("message") or body.get("error_title") or body.get("error_type")
+    if msg:
+        clean = re.sub(r"[^A-Za-z0-9_.\- /]+", "", str(msg)).strip().replace(" ", "_")
+        if clean:
+            return clean[:48]
+    status_val = body.get("status")
+    if isinstance(status_val, str) and status_val.lower() == "fail":
+        if body.get("require_login"):
+            return "fail_require_login"
+        return "fail"
+    data_part = body.get("data")
+    if isinstance(data_part, dict) and "user" in data_part and not data_part.get("user"):
+        return "user_null"
+    return "ok_no_user"
+
+
+def _fmt_ig_dim(user: Optional[dict[str, Any]]) -> str:
+    if not isinstance(user, dict):
+        return "none"
+    best = _pick_best_ig_dp(user)
+    if not best:
+        return "default"
+    return f"{best.get('width')}x{best.get('height')}"
+
+
 def _has_hd_ig_pic(user: Optional[dict[str, Any]]) -> bool:
     if not isinstance(user, dict) or bool(user.get("has_anonymous_profile_picture")):
         return False
@@ -3440,6 +3506,7 @@ async def _fetch_ig_mobile_api_user(
     cookie_header: str,
     csrf: Optional[str],
     target_lower: str,
+    trace: Optional[list[str]] = None,
 ) -> tuple[Optional[dict[str, Any]], str, int, bool, bool, bool]:
     """
     Query Instagram's mobile i.instagram.com endpoints using a clean httpx client
@@ -3485,42 +3552,65 @@ async def _fetch_ig_mobile_api_user(
         for ep_name, ep_url in endpoints:
             if hit_429 or _has_hd_ig_pic(best_user):
                 break
-            for _, m_headers in header_variants:
+            for variant_name, m_headers in header_variants:
                 try:
                     res = await m_client.get(ep_url, headers=m_headers)
                     last_status = res.status_code
                     if res.status_code == 429:
                         hit_429 = True
+                        if trace is not None:
+                            trace.append(f"{ep_name}[{variant_name}]=429")
                         break
                     if res.status_code == 404:
+                        if trace is not None:
+                            trace.append(f"{ep_name}[{variant_name}]=404:{_summarize_ig_api_reason(res)}")
                         break
                     if res.status_code in (401, 403):
                         saw_login = True
+                        if trace is not None:
+                            trace.append(f"{ep_name}[{variant_name}]={res.status_code}:{_summarize_ig_api_reason(res)}")
                         continue
                     if 300 <= res.status_code < 400:
                         loc = res.headers.get("location") or ""
+                        loc_path = (urlparse(loc).path or "")[:32]
                         if _is_login_wall_url(loc):
                             saw_login = True
+                        if trace is not None:
+                            trace.append(f"{ep_name}[{variant_name}]={res.status_code}:redir:{loc_path}")
                         continue
                     if res.status_code != 200:
+                        if trace is not None:
+                            trace.append(f"{ep_name}[{variant_name}]={res.status_code}:{_summarize_ig_api_reason(res)}")
                         continue
                     ctype = (res.headers.get("content-type") or "").lower()
                     if "json" not in ctype:
+                        if trace is not None:
+                            trace.append(f"{ep_name}[{variant_name}]=200:{_summarize_ig_api_reason(res)}")
                         continue
                     body = res.json()
                     if not isinstance(body, dict):
+                        if trace is not None:
+                            trace.append(f"{ep_name}[{variant_name}]=200:json_non_dict")
                         continue
                     if _response_body_looks_like_login(body):
                         saw_login = True
+                        if trace is not None:
+                            trace.append(f"{ep_name}[{variant_name}]=200:{_summarize_ig_api_reason(res)}")
                         continue
                     info_user = body.get("user")
                     if not isinstance(info_user, dict):
+                        if trace is not None:
+                            trace.append(f"{ep_name}[{variant_name}]=200:{_summarize_ig_api_reason(res)}")
                         continue
                     i_uname = info_user.get("username")
                     if isinstance(i_uname, str) and i_uname.strip() and i_uname.strip().lower() != target_lower:
+                        if trace is not None:
+                            trace.append(f"{ep_name}[{variant_name}]=200:uname_mismatch")
                         continue
                     if _pick_best_ig_dp(info_user):
                         score = _ig_dp_quality_score(info_user)
+                        if trace is not None:
+                            trace.append(f"{ep_name}[{variant_name}]=200:dim={_fmt_ig_dim(info_user)}")
                         if score > best_score:
                             best_score = score
                             best_user = info_user
@@ -3529,7 +3619,11 @@ async def _fetch_ig_mobile_api_user(
                             return best_user, best_ep, last_status, hit_429, saw_login, saw_default
                     else:
                         saw_default = True
-                except Exception:
+                        if trace is not None:
+                            trace.append(f"{ep_name}[{variant_name}]=200:default_avatar")
+                except Exception as exc:
+                    if trace is not None:
+                        trace.append(f"{ep_name}[{variant_name}]=err:{type(exc).__name__}")
                     continue
 
     return best_user, best_ep, last_status, hit_429, saw_login, saw_default
@@ -3679,6 +3773,8 @@ async def fetch_instagram_dp(request: Request, payload: InstagramDpRequest):
     last_endpoint = "none"
     last_proxy_error = ""
     target_lower = username.lower()
+    cookie_flags = _summarize_ig_cookie_flags(cookie_map)
+    trace_steps: list[str] = []
 
     for candidate_proxy in proxy_candidates:
         proxy_label = _mask_proxy_for_log(candidate_proxy)
@@ -3705,38 +3801,48 @@ async def fetch_instagram_dp(request: Request, payload: InstagramDpRequest):
 
                         if res.status_code == 404:
                             http_404 = True
+                            trace_steps.append(f"{ep_name}=404:{_summarize_ig_api_reason(res)}")
                             continue
                         if res.status_code == 429:
                             rate_limited = True
                             proxy_hit_429 = True
+                            trace_steps.append(f"{ep_name}=429")
                             continue
                         if _is_login_wall_url(final_url) or res.status_code in (401, 403):
                             login_required = True
+                            r_path = (urlparse(final_url).path or "")[:32] if _is_login_wall_url(final_url) else _summarize_ig_api_reason(res)
+                            trace_steps.append(f"{ep_name}={res.status_code}:{r_path}")
                             continue
 
                         content_type = (res.headers.get("content-type") or "").lower()
                         if res.status_code != 200:
+                            trace_steps.append(f"{ep_name}={res.status_code}:{_summarize_ig_api_reason(res)}")
                             continue
                         if "json" not in content_type:
                             login_required = True
+                            trace_steps.append(f"{ep_name}=200:{_summarize_ig_api_reason(res)}")
                             continue
 
                         body = res.json()
                         if not isinstance(body, dict):
+                            trace_steps.append(f"{ep_name}=200:json_non_dict")
                             continue
                         if _response_body_looks_like_login(body):
                             login_required = True
+                            trace_steps.append(f"{ep_name}=200:{_summarize_ig_api_reason(res)}")
                             continue
 
                         data_part = body.get("data")
                         if isinstance(data_part, dict) and "user" in data_part:
                             if not data_part.get("user"):
                                 soft_user_null = True
+                                trace_steps.append(f"{ep_name}=200:user_null")
                                 continue
                             if isinstance(data_part["user"], dict):
                                 candidate_user = data_part["user"]
                                 c_uname = candidate_user.get("username")
                                 if isinstance(c_uname, str) and c_uname.strip() and c_uname.strip().lower() != target_lower:
+                                    trace_steps.append(f"{ep_name}=200:uname_mismatch")
                                     continue
                                 uid_val = candidate_user.get("id") or candidate_user.get("pk")
                                 if uid_val is not None and str(uid_val).isdigit():
@@ -3746,11 +3852,16 @@ async def fetch_instagram_dp(request: Request, payload: InstagramDpRequest):
                                 if _pick_best_ig_dp(candidate_user):
                                     user_obj = candidate_user
                                     winning_endpoint = ep_name
+                                    trace_steps.append(f"{ep_name}=200:dim={_fmt_ig_dim(candidate_user)},uid={bool(discovered_user_id)}")
                                     break
                                 else:
                                     default_avatar_seen = True
+                                    trace_steps.append(f"{ep_name}=200:default_avatar")
+                        else:
+                            trace_steps.append(f"{ep_name}=200:{_summarize_ig_api_reason(res)}")
                     except (CurlRequestsError, ValueError) as exc:
                         last_proxy_error = f"{ep_name}:{type(exc).__name__}"
+                        trace_steps.append(f"{ep_name}=err:{type(exc).__name__}")
                         print(f"[ig-dp] req_err user={username} proxy={proxy_label} ep={ep_name} err={exc}")
                         continue
 
@@ -3765,15 +3876,20 @@ async def fetch_instagram_dp(request: Request, payload: InstagramDpRequest):
                         if ts_res.status_code == 429:
                             rate_limited = True
                             proxy_hit_429 = True
+                            trace_steps.append("topsearch=429")
                         elif _is_login_wall_url(ts_final_url) or ts_res.status_code in (401, 403):
                             login_required = True
+                            r_path = (urlparse(ts_final_url).path or "")[:32] if _is_login_wall_url(ts_final_url) else _summarize_ig_api_reason(ts_res)
+                            trace_steps.append(f"topsearch={ts_res.status_code}:{r_path}")
                         elif ts_res.status_code == 200 and "json" in (ts_res.headers.get("content-type") or "").lower():
                             ts_body = ts_res.json()
                             if isinstance(ts_body, dict):
                                 if _response_body_looks_like_login(ts_body):
                                     login_required = True
+                                    trace_steps.append(f"topsearch=200:{_summarize_ig_api_reason(ts_res)}")
                                 else:
                                     users_list = ts_body.get("users")
+                                    matched_ts = False
                                     if isinstance(users_list, list):
                                         for entry in users_list:
                                             u = entry.get("user") if isinstance(entry, dict) else None
@@ -3782,6 +3898,7 @@ async def fetch_instagram_dp(request: Request, payload: InstagramDpRequest):
                                                 and isinstance(u.get("username"), str)
                                                 and u["username"].strip().lower() == target_lower
                                             ):
+                                                matched_ts = True
                                                 if meta_user_holder is None:
                                                     meta_user_holder = u
                                                 if _pick_best_ig_dp(u):
@@ -3791,9 +3908,15 @@ async def fetch_instagram_dp(request: Request, payload: InstagramDpRequest):
                                                 pk_val = u.get("pk") or u.get("id")
                                                 if pk_val is not None and str(pk_val).isdigit():
                                                     discovered_user_id = str(pk_val)
+                                                trace_steps.append(f"topsearch=200:match,dim={_fmt_ig_dim(u)},uid={bool(discovered_user_id)}")
                                                 break
+                                    if not matched_ts:
+                                        trace_steps.append("topsearch=200:no_match")
+                        else:
+                            trace_steps.append(f"topsearch={ts_res.status_code}:{_summarize_ig_api_reason(ts_res)}")
                     except (CurlRequestsError, ValueError) as exc:
                         last_proxy_error = f"topsearch:{type(exc).__name__}"
+                        trace_steps.append(f"topsearch=err:{type(exc).__name__}")
                         print(f"[ig-dp] req_err user={username} proxy={proxy_label} ep=topsearch err={exc}")
 
                 # Step 3: Profile HTML fallback (authenticated first, then unauthenticated public/crawler HTML
@@ -3807,7 +3930,7 @@ async def fetch_instagram_dp(request: Request, payload: InstagramDpRequest):
                     html_attempts.append(("html_crawler", crawler_html_headers))
 
                     for ep_name, ep_html_headers in html_attempts:
-                        if html_user_fallback and discovered_user_id:
+                        if _has_hd_ig_pic(html_user_fallback) and discovered_user_id:
                             break
                         if proxy_hit_429 or page_missing:
                             break
@@ -3820,13 +3943,16 @@ async def fetch_instagram_dp(request: Request, payload: InstagramDpRequest):
                             if html_res.status_code == 429:
                                 rate_limited = True
                                 proxy_hit_429 = True
+                                trace_steps.append(f"{ep_name}=429")
                                 break
                             if _is_login_wall_url(html_final_url):
                                 if ep_name == "html_profile":
                                     login_required = True
+                                trace_steps.append(f"{ep_name}={html_res.status_code}:login_wall")
                                 continue
                             if html_res.status_code == 404:
                                 page_missing = True
+                                trace_steps.append(f"{ep_name}=404")
                                 break
                             if html_res.status_code == 200:
                                 page_text = html_res.text or ""
@@ -3834,9 +3960,11 @@ async def fetch_instagram_dp(request: Request, payload: InstagramDpRequest):
                                 if fallback_user:
                                     if meta_user_holder is None:
                                         meta_user_holder = fallback_user
+                                    else:
+                                        meta_user_holder = _merge_ig_user_metadata(meta_user_holder, fallback_user)
                                     if _pick_best_ig_dp(fallback_user):
-                                        if html_user_fallback is None:
-                                            html_user_fallback = fallback_user
+                                        if html_user_fallback is None or _ig_dp_quality_score(fallback_user) > _ig_dp_quality_score(html_user_fallback):
+                                            html_user_fallback = _merge_ig_user_metadata(fallback_user, html_user_fallback or meta_user_holder)
                                             html_winning_ep = ep_name
                                     else:
                                         default_avatar_seen = True
@@ -3849,13 +3977,23 @@ async def fetch_instagram_dp(request: Request, payload: InstagramDpRequest):
                                 if not fallback_user and not uid_from_html:
                                     if _html_looks_like_page_missing(page_text):
                                         page_missing = True
+                                        trace_steps.append(f"{ep_name}=200:page_missing")
                                         break
-                                    elif _html_looks_like_login_wall(page_text, username) and ep_name == "html_profile":
-                                        login_required = True
-                                if html_user_fallback and discovered_user_id:
+                                    elif _html_looks_like_login_wall(page_text, username):
+                                        if ep_name == "html_profile":
+                                            login_required = True
+                                        trace_steps.append(f"{ep_name}=200:login_html")
+                                    else:
+                                        trace_steps.append(f"{ep_name}=200:no_user_no_uid")
+                                else:
+                                    trace_steps.append(f"{ep_name}=200:dim={_fmt_ig_dim(fallback_user)},uid={bool(discovered_user_id)}")
+                                if _has_hd_ig_pic(html_user_fallback) and discovered_user_id:
                                     break
+                            else:
+                                trace_steps.append(f"{ep_name}={html_res.status_code}")
                         except (CurlRequestsError, ValueError) as exc:
                             last_proxy_error = f"{ep_name}:{type(exc).__name__}"
+                            trace_steps.append(f"{ep_name}=err:{type(exc).__name__}")
                             print(f"[ig-dp] req_err user={username} proxy={proxy_label} ep={ep_name} err={exc}")
 
                 # Step 4: Full HD mobile + web /users/{user_id}/info/ & /users/{username}/usernameinfo/
@@ -3879,6 +4017,7 @@ async def fetch_instagram_dp(request: Request, payload: InstagramDpRequest):
                             cookie_header=cookie_header,
                             csrf=csrf,
                             target_lower=target_lower,
+                            trace=trace_steps,
                         )
                         if m_status:
                             last_status = m_status
@@ -3901,6 +4040,7 @@ async def fetch_instagram_dp(request: Request, payload: InstagramDpRequest):
                                 winning_endpoint = m_ep
                     except Exception as exc:
                         last_proxy_error = f"i_mobile:{type(exc).__name__}"
+                        trace_steps.append(f"i_mobile=err:{type(exc).__name__}")
                         print(f"[ig-dp] req_err user={username} proxy={proxy_label} ep=i_mobile err={exc}")
 
                 if discovered_user_id and not _has_hd_ig_pic(user_obj) and not proxy_hit_429:
@@ -3926,24 +4066,30 @@ async def fetch_instagram_dp(request: Request, payload: InstagramDpRequest):
                             if info_res.status_code == 429:
                                 rate_limited = True
                                 proxy_hit_429 = True
+                                trace_steps.append(f"{ep_name}=429")
                                 break
                             if _is_login_wall_url(info_final_url) or info_res.status_code in (401, 403):
                                 login_required = True
+                                r_path = (urlparse(info_final_url).path or "")[:32] if _is_login_wall_url(info_final_url) else _summarize_ig_api_reason(info_res)
+                                trace_steps.append(f"{ep_name}={info_res.status_code}:{r_path}")
                                 continue
                             if info_res.status_code == 200 and "json" in (info_res.headers.get("content-type") or "").lower():
                                 info_body = info_res.json()
                                 if isinstance(info_body, dict):
                                     if _response_body_looks_like_login(info_body):
                                         login_required = True
+                                        trace_steps.append(f"{ep_name}=200:{_summarize_ig_api_reason(info_res)}")
                                         continue
                                     info_user = info_body.get("user")
                                     if isinstance(info_user, dict):
                                         i_uname = info_user.get("username")
                                         if isinstance(i_uname, str) and i_uname.strip() and i_uname.strip().lower() != target_lower:
+                                            trace_steps.append(f"{ep_name}=200:uname_mismatch")
                                             continue
                                         if meta_user_holder is None:
                                             meta_user_holder = info_user
                                         if _pick_best_ig_dp(info_user):
+                                            trace_steps.append(f"{ep_name}=200:dim={_fmt_ig_dim(info_user)}")
                                             if _ig_dp_quality_score(info_user) > _ig_dp_quality_score(user_obj):
                                                 user_obj = _merge_ig_user_metadata(info_user, user_obj or meta_user_holder)
                                                 winning_endpoint = ep_name
@@ -3951,8 +4097,14 @@ async def fetch_instagram_dp(request: Request, payload: InstagramDpRequest):
                                                 break
                                         else:
                                             default_avatar_seen = True
+                                            trace_steps.append(f"{ep_name}=200:default_avatar")
+                                    else:
+                                        trace_steps.append(f"{ep_name}=200:{_summarize_ig_api_reason(info_res)}")
+                            else:
+                                trace_steps.append(f"{ep_name}={info_res.status_code}:{_summarize_ig_api_reason(info_res)}")
                         except (CurlRequestsError, ValueError) as exc:
                             last_proxy_error = f"{ep_name}:{type(exc).__name__}"
+                            trace_steps.append(f"{ep_name}=err:{type(exc).__name__}")
                             print(f"[ig-dp] req_err user={username} proxy={proxy_label} ep={ep_name} err={exc}")
                             continue
 
@@ -3994,6 +4146,10 @@ async def fetch_instagram_dp(request: Request, payload: InstagramDpRequest):
 
     if not user_obj:
         # Non-secret diagnostic log on VPS to pinpoint cookie/proxy/endpoint issues
+        print(
+            f"[ig-dp] trace user={username} cookies={cookie_flags} ua_custom={bool(custom_ua)} "
+            f"steps={'; '.join(trace_steps) or 'none'}"
+        )
         print(
             f"[ig-dp] fail user={username} has_session={has_session} cookie_src={cookie_source} "
             f"proxy_tries={len(proxy_candidates)} last_ep={last_endpoint} last_status={last_status} "
@@ -4109,6 +4265,11 @@ async def fetch_instagram_dp(request: Request, payload: InstagramDpRequest):
         referer="https://www.instagram.com/",
         platform="instagram",
     )
+    if not _has_hd_ig_pic(user_obj):
+        print(
+            f"[ig-dp] trace user={resolved_username} cookies={cookie_flags} ua_custom={bool(custom_ua)} "
+            f"steps={'; '.join(trace_steps) or 'none'}"
+        )
     print(
         f"[ig-dp] ok user={resolved_username} ep={winning_endpoint} "
         f"dim={best_pic.get('width')}x{best_pic.get('height')} ext={dp_ext} "
