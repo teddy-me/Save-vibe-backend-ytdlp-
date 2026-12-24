@@ -3775,43 +3775,92 @@ async def _fetch_ig_graphql_user(
                         trace.append(f"{ep_name}[{doc_id[-5:]}]={res.status_code}:{_summarize_ig_api_reason(res)}")
                     continue
                 ctype = (res.headers.get("content-type") or "").lower()
-                if "json" not in ctype:
+                raw_text = (res.text or "").lstrip()
+                if raw_text.startswith("for (;;);"):
+                    raw_text = raw_text[len("for (;;);"):].lstrip()
+                if not raw_text or raw_text.startswith("<"):
+                    if trace is not None:
+                        trace.append(f"{ep_name}[{doc_id[-5:]}]=200:html_or_empty")
+                    break
+                if "json" not in ctype and "javascript" not in ctype and not raw_text.startswith("{"):
                     if trace is not None:
                         trace.append(f"{ep_name}[{doc_id[-5:]}]=200:{_summarize_ig_api_reason(res)}")
                     break
-                body = res.json()
-                if not isinstance(body, dict):
+
+                parsed_bodies: list[dict[str, Any]] = []
+                try:
+                    single = json.loads(raw_text)
+                    if isinstance(single, dict):
+                        parsed_bodies.append(single)
+                except ValueError:
+                    for line in raw_text.splitlines():
+                        line_s = line.strip()
+                        if line_s.startswith("for (;;);"):
+                            line_s = line_s[len("for (;;);"):].strip()
+                        if not line_s.startswith("{"):
+                            continue
+                        try:
+                            chunk = json.loads(line_s)
+                            if isinstance(chunk, dict):
+                                parsed_bodies.append(chunk)
+                        except ValueError:
+                            continue
+
+                if not parsed_bodies:
                     if trace is not None:
-                        trace.append(f"{ep_name}[{doc_id[-5:]}]=200:json_non_dict")
+                        preview = re.sub(r"[^A-Za-z0-9_.\-:]+", "_", raw_text[:36]).strip("_")
+                        trace.append(f"{ep_name}[{doc_id[-5:]}]=200:unparsed:{preview}")
                     continue
-                if _response_body_looks_like_login(body):
+
+                if any(_response_body_looks_like_login(b) for b in parsed_bodies):
                     saw_login = True
+                    msg_hint = ""
+                    for b in parsed_bodies:
+                        if b.get("message") or b.get("error_title"):
+                            msg_hint = re.sub(r"[^A-Za-z0-9_.\- /]+", "", str(b.get("message") or b.get("error_title"))).strip().replace(" ", "_")[:36]
+                            break
                     if trace is not None:
-                        trace.append(f"{ep_name}[{doc_id[-5:]}]=200:{_summarize_ig_api_reason(res)}")
+                        trace.append(f"{ep_name}[{doc_id[-5:]}]=200:{msg_hint or 'login_required'}")
                     break
-                data_part = body.get("data")
+
                 gql_user: Optional[dict[str, Any]] = None
-                if isinstance(data_part, dict):
-                    cand = data_part.get("user") or data_part.get("xig_user_by_igid_v2")
-                    if isinstance(cand, dict):
-                        gql_user = cand
-                if gql_user is None:
-                    gql_user = _find_ig_user_node_in_json(body, target_lower)
+                gql_user_score = -1
+                for body in parsed_bodies:
+                    cand_user: Optional[dict[str, Any]] = None
+                    data_part = body.get("data")
+                    if isinstance(data_part, dict):
+                        cand = data_part.get("user") or data_part.get("xig_user_by_igid_v2")
+                        if isinstance(cand, dict):
+                            cand_user = cand
+                    if cand_user is None:
+                        cand_user = _find_ig_user_node_in_json(body, target_lower)
+                    if isinstance(cand_user, dict):
+                        c_uname = cand_user.get("username")
+                        if isinstance(c_uname, str) and c_uname.strip() and c_uname.strip().lower() != target_lower:
+                            continue
+                        c_score = _ig_dp_quality_score(cand_user)
+                        if gql_user is None or c_score > gql_user_score:
+                            gql_user = cand_user
+                            gql_user_score = c_score
+
                 if not isinstance(gql_user, dict):
-                    err_hint = _summarize_ig_api_reason(res)
-                    errs = body.get("errors")
-                    if isinstance(errs, list) and errs and isinstance(errs[0], dict) and errs[0].get("message"):
-                        clean_err = re.sub(r"[^A-Za-z0-9_.\- /]+", "", str(errs[0]["message"])).strip().replace(" ", "_")
-                        if clean_err:
-                            err_hint = f"gql:{clean_err[:36]}"
+                    err_hint = ""
+                    for b in parsed_bodies:
+                        if b.get("errorSummary") or b.get("errorDescription") or b.get("message"):
+                            raw_err = str(b.get("errorSummary") or b.get("message") or b.get("errorDescription"))
+                            err_hint = "gql:" + re.sub(r"[^A-Za-z0-9_.\- /]+", "", raw_err).strip().replace(" ", "_")[:36]
+                            break
+                        errs = b.get("errors")
+                        if isinstance(errs, list) and errs and isinstance(errs[0], dict) and errs[0].get("message"):
+                            err_hint = "gql:" + re.sub(r"[^A-Za-z0-9_.\- /]+", "", str(errs[0]["message"])).strip().replace(" ", "_")[:36]
+                            break
+                    if not err_hint:
+                        keys_str = ",".join(list(parsed_bodies[0].keys())[:4])
+                        err_hint = f"no_user[{keys_str[:32]}]"
                     if trace is not None:
                         trace.append(f"{ep_name}[{doc_id[-5:]}]=200:{err_hint}")
                     continue
-                g_uname = gql_user.get("username")
-                if isinstance(g_uname, str) and g_uname.strip() and g_uname.strip().lower() != target_lower:
-                    if trace is not None:
-                        trace.append(f"{ep_name}[{doc_id[-5:]}]=200:uname_mismatch")
-                    continue
+
                 if _pick_best_ig_dp(gql_user):
                     score = _ig_dp_quality_score(gql_user)
                     if trace is not None:
