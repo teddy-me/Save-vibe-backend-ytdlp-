@@ -1569,6 +1569,8 @@ def get_referer_for_url(url: str) -> Optional[str]:
         return "https://www.tiktok.com/"
     if "reddit" in lower or "redd.it" in lower:
         return "https://www.reddit.com/"
+    if "audiomack" in lower:
+        return "https://audiomack.com/"
     return None
 
 
@@ -5290,3 +5292,745 @@ async def proxy_media_stream(
         headers=resp_headers,
         background=BackgroundTask(close_proxy_stream, upstream),
     )
+
+
+# ---------------------------------------------------------------------------
+# Audiomack MP3 Downloader (yt-dlp metadata extractor + signed MP3 pipeline)
+# ---------------------------------------------------------------------------
+
+AUDIOMACK_DIR = "/tmp/savevibe_audiomack"
+audiomack_cache: TTLCache[str, dict[str, Any]] = TTLCache(maxsize=300, ttl=240)
+audiomack_locks: dict[str, asyncio.Lock] = {}
+audiomack_audio_jobs: TTLCache[str, dict[str, Any]] = TTLCache(maxsize=500, ttl=600)
+audiomack_audio_locks: dict[str, asyncio.Lock] = {}
+
+
+class AudiomackRequest(BaseModel):
+    url: HttpUrl
+    proxyUrl: Optional[str] = None
+    cookies: Optional[str] = None
+    userAgent: Optional[str] = None
+
+
+def is_allowed_audiomack_host(hostname: str) -> bool:
+    return _is_allowed_host_or_subdomain(hostname, "audiomack.com")
+
+
+def format_duration_mmss(seconds: Any) -> str:
+    if seconds is None:
+        return "00:00"
+    try:
+        total = int(round(float(seconds)))
+        if total <= 0:
+            return "00:00"
+        hours, remainder = divmod(total, 3600)
+        mins, secs = divmod(remainder, 60)
+        if hours > 0:
+            return f"{hours}:{mins:02d}:{secs:02d}"
+        return f"{mins:02d}:{secs:02d}"
+    except (ValueError, TypeError):
+        return "00:00"
+
+
+def _cleanup_old_audiomack_files(max_age_seconds: int = 300, max_files: int = 12) -> None:
+    if not os.path.isdir(AUDIOMACK_DIR):
+        return
+    now = time.time()
+    entries: list[tuple[float, str]] = []
+    for fname in os.listdir(AUDIOMACK_DIR):
+        fpath = os.path.join(AUDIOMACK_DIR, fname)
+        if not os.path.isfile(fpath):
+            continue
+        try:
+            mtime = os.path.getmtime(fpath)
+            if now - mtime > max_age_seconds:
+                os.remove(fpath)
+            else:
+                entries.append((mtime, fpath))
+        except OSError:
+            pass
+    if len(entries) > max_files:
+        entries.sort(key=lambda item: item[0])
+        for _, old_path in entries[: len(entries) - max_files]:
+            try:
+                os.remove(old_path)
+            except OSError:
+                pass
+
+
+def _register_audiomack_audio_job(
+    *,
+    original_url: str,
+    media_url: str,
+    title: str,
+    artist: str,
+    album: str,
+    bitrate_kbps: int,
+    proxy_url: Optional[str],
+    http_headers: Optional[dict[str, str]],
+) -> str:
+    seed = f"am_mp3|{original_url}|{media_url}|{bitrate_kbps}|{proxy_url or ''}"
+    job_id = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:20]
+    existing = audiomack_audio_jobs.get(job_id)
+    ready_path = (
+        existing.get("ready_path")
+        if existing and existing.get("ready_path") and os.path.exists(existing["ready_path"])
+        else None
+    )
+    audiomack_audio_jobs[job_id] = {
+        "original_url": original_url,
+        "media_url": media_url,
+        "title": title,
+        "artist": artist,
+        "album": album,
+        "bitrate_kbps": max(64, min(320, int(bitrate_kbps or 320))),
+        "proxy_url": proxy_url,
+        "http_headers": sanitize_job_headers(http_headers),
+        "ready_path": ready_path,
+        "created_at": time.time(),
+    }
+    return sign_job_id(job_id)
+
+
+def _extract_featuring_artists(title: str, base_artist: str, info: dict[str, Any]) -> list[str]:
+    found: list[str] = []
+    seen = {base_artist.strip().lower()} if base_artist.strip() else set()
+
+    def _add(raw_name: str) -> None:
+        cleaned = raw_name.strip(" ()[]-–—.,;&")
+        if not cleaned:
+            return
+        key = cleaned.lower()
+        if key not in seen:
+            seen.add(key)
+            found.append(cleaned)
+
+    raw_artists = info.get("artists")
+    if isinstance(raw_artists, list):
+        for a in raw_artists:
+            if isinstance(a, str):
+                _add(a)
+
+    feat_match = re.search(r"(?:\(|\[|\s)(?:feat\.?|ft\.?|featuring)\s+([^)\]]+)", title, flags=re.IGNORECASE)
+    if feat_match:
+        chunk = feat_match.group(1)
+        for part in re.split(r"\s*(?:,|&|\band\b|\bx\b)\s*", chunk, flags=re.IGNORECASE):
+            _add(part)
+
+    return found[:8]
+
+
+def _pick_best_audiomack_cover(info: dict[str, Any], fallback_info: Optional[dict[str, Any]] = None) -> tuple[str, Optional[int], Optional[int]]:
+    candidates: list[dict[str, Any]] = []
+    for source in (info, fallback_info):
+        if not isinstance(source, dict):
+            continue
+        thumbs = source.get("thumbnails")
+        if isinstance(thumbs, list):
+            for t in thumbs:
+                if isinstance(t, dict) and isinstance(t.get("url"), str) and t["url"].startswith(("http://", "https://")):
+                    candidates.append(t)
+        thumb = source.get("thumbnail")
+        if isinstance(thumb, str) and thumb.startswith(("http://", "https://")):
+            candidates.append({"url": thumb, "width": 0, "height": 0, "preference": -1})
+
+    if not candidates:
+        return "", None, None
+
+    candidates.sort(
+        key=lambda t: (
+            int(t.get("width") or 0) * int(t.get("height") or 0),
+            int(t.get("width") or 0),
+            int(t.get("preference") or 0),
+        ),
+        reverse=True,
+    )
+    best = candidates[0]
+    url = str(best["url"]).strip()
+    width = int(best["width"]) if isinstance(best.get("width"), (int, float)) and best.get("width") > 0 else None
+    height = int(best["height"]) if isinstance(best.get("height"), (int, float)) and best.get("height") > 0 else None
+
+    # Request higher-res cover art from assets.audiomack.com when query is unsigned and small
+    try:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        if host.endswith("audiomack.com") and parsed.query:
+            qs = parse_qsl(parsed.query, keep_blank_values=True)
+            lower_keys = {k.lower() for k, _ in qs}
+            if not (lower_keys & {"signature", "expires", "policy", "token", "key-pair-id"}):
+                new_qs = []
+                upgraded = False
+                for k, v in qs:
+                    if k.lower() in ("width", "height") and v.isdigit() and int(v) < 1000:
+                        new_qs.append((k, "1000"))
+                        upgraded = True
+                    else:
+                        new_qs.append((k, v))
+                if upgraded:
+                    url = urlunparse((parsed.scheme, parsed.netloc, parsed.path, parsed.params, urlencode(new_qs), ""))
+                    width = width or 1000
+                    height = height or 1000
+    except Exception:
+        pass
+
+    return url, width, height
+
+
+def _infer_cover_ext(url: str) -> str:
+    try:
+        path = urlparse(url).path.lower()
+        if path.endswith(".png"):
+            return "png"
+        if path.endswith(".webp"):
+            return "webp"
+    except Exception:
+        pass
+    return "jpg"
+
+
+def _audiomack_audio_sort_key(fmt: dict[str, Any]) -> tuple[int, int, float, int]:
+    ext = (fmt.get("ext") or "").lower()
+    acodec = (fmt.get("acodec") or "").lower()
+    is_direct = 1 if is_direct_http_protocol(fmt) else 0
+    if ext == "flac" or "flac" in acodec:
+        codec_rank = 5
+    elif ext == "wav" or "pcm" in acodec:
+        codec_rank = 4
+    elif ext == "mp3" or "mp3" in acodec:
+        codec_rank = 3
+    elif ext in ("m4a", "mp4", "aac") or any(k in acodec for k in ("mp4a", "aac")):
+        codec_rank = 2
+    else:
+        codec_rank = 1
+    bitrate = float(fmt.get("abr") or fmt.get("tbr") or 0.0)
+    return (codec_rank, is_direct, bitrate, int(fmt.get("asr") or 0))
+
+
+def _build_audiomack_track_payload(
+    entry: dict[str, Any],
+    *,
+    fallback_url: str,
+    proxy_url: Optional[str],
+    parent_album: str = "",
+    parent_cover_url: str = "",
+    parent_cover_w: Optional[int] = None,
+    parent_cover_h: Optional[int] = None,
+) -> Optional[dict[str, Any]]:
+    track_url = str(entry.get("webpage_url") or fallback_url or "").strip()
+    if not track_url:
+        return None
+
+    title = str(entry.get("track") or entry.get("title") or "Audiomack Track").strip()
+    title = re.sub(r"\s+", " ", title)[:180]
+
+    artist = str(
+        entry.get("artist")
+        or entry.get("creator")
+        or entry.get("uploader")
+        or entry.get("album_artist")
+        or entry.get("uploader_id")
+        or "Unknown Artist"
+    ).strip()
+    artist = re.sub(r"\s+", " ", artist)[:140]
+
+    featuring = _extract_featuring_artists(title, artist, entry)
+    album = str(
+        entry.get("album")
+        or parent_album
+        or entry.get("playlist_title")
+        or entry.get("playlist")
+        or ""
+    ).strip()[:160]
+
+    raw_duration = entry.get("duration")
+    duration_seconds = int(round(float(raw_duration))) if isinstance(raw_duration, (int, float)) and raw_duration > 0 else 0
+    duration_label = format_duration_mmss(duration_seconds)
+
+    cover_url, cover_w, cover_h = _pick_best_audiomack_cover(entry)
+    if not cover_url and parent_cover_url:
+        cover_url, cover_w, cover_h = parent_cover_url, parent_cover_w, parent_cover_h
+
+    cover_proxy_path = ""
+    cover_download_path = ""
+    cover_ext = _infer_cover_ext(cover_url) if cover_url else "jpg"
+    if cover_url:
+        cover_token = register_proxy_job(
+            media_url=cover_url,
+            title=f"{artist}_{title}" if artist else title,
+            ext=cover_ext,
+            suffix="cover",
+            proxy_url=proxy_url,
+            referer="https://audiomack.com/",
+            original_url=track_url,
+            platform="audiomack",
+            is_audio=False,
+        )
+        cover_proxy_path = f"/api/proxy?token={cover_token}&dl=0"
+        cover_download_path = f"/api/proxy?token={cover_token}&dl=1"
+
+    raw_formats = entry.get("formats") or []
+    if not raw_formats and entry.get("url"):
+        raw_formats = [entry]
+
+    audio_formats = [
+        f
+        for f in raw_formats
+        if isinstance(f, dict)
+        and isinstance(f.get("url"), str)
+        and f["url"].startswith(("http://", "https://"))
+        and (
+            (f.get("vcodec") or "").lower() in ("", "none")
+            or (f.get("ext") or "").lower() in ("mp3", "m4a", "aac", "flac", "wav", "ogg", "opus", "mp4")
+        )
+    ]
+
+    if not audio_formats:
+        return None
+
+    # Sort highest quality first
+    audio_formats.sort(key=_audiomack_audio_sort_key, reverse=True)
+    direct_formats = [f for f in audio_formats if is_direct_http_protocol(f)]
+    hls_formats = [f for f in audio_formats if not is_direct_http_protocol(f)]
+
+    info_headers = sanitize_job_headers(entry.get("http_headers"))
+    download_options: list[dict[str, Any]] = []
+    seen_option_keys: set[str] = set()
+    play_proxy_path = ""
+
+    # 1. Pick live playable direct stream (prefer progressive MP3 / M4A)
+    best_direct = direct_formats[0] if direct_formats else None
+    if best_direct:
+        bd_ext = (best_direct.get("ext") or "mp3").lower()
+        if bd_ext == "mp4":
+            bd_ext = "m4a"
+        bd_token = register_proxy_job(
+            media_url=best_direct["url"],
+            title=f"{artist} - {title}" if artist else title,
+            ext=bd_ext,
+            suffix="audio",
+            proxy_url=proxy_url,
+            referer="https://audiomack.com/",
+            http_headers=best_direct.get("http_headers") or info_headers,
+            original_url=track_url,
+            platform="audiomack",
+            format_id=str(best_direct.get("format_id") or ""),
+            is_audio=True,
+        )
+        play_proxy_path = f"/api/proxy?token={bd_token}&dl=0"
+
+    # 2. If server FFmpeg is available and best source is HLS or non-MP3, expose highest-quality 320kbps MP3 option
+    best_any = audio_formats[0]
+    best_any_ext = (best_any.get("ext") or "").lower()
+    best_any_bitrate = int(round(float(best_any.get("abr") or best_any.get("tbr") or 0)))
+
+    if FFMPEG_PATH and (not best_direct or best_any_ext != "mp3" or not is_direct_http_protocol(best_any)):
+        target_kbps = 320 if best_any_bitrate == 0 or best_any_bitrate >= 220 else (256 if best_any_bitrate >= 180 else 192)
+        mp3_token = _register_audiomack_audio_job(
+            original_url=track_url,
+            media_url=best_any["url"],
+            title=title,
+            artist=artist,
+            album=album,
+            bitrate_kbps=target_kbps,
+            proxy_url=proxy_url,
+            http_headers=best_any.get("http_headers") or info_headers,
+        )
+        est_bytes = int((duration_seconds * target_kbps * 1000) / 8) if duration_seconds > 0 else 0
+        mp3_path = f"/api/audiomack-audio?token={mp3_token}&dl=1"
+        mp3_play_path = f"/api/audiomack-audio?token={mp3_token}&dl=0"
+        if not play_proxy_path:
+            play_proxy_path = mp3_play_path
+        download_options.append(
+            {
+                "id": f"mp3_{target_kbps}",
+                "label": f"MP3 {target_kbps} kbps (Highest Quality)",
+                "format": "MP3",
+                "bitrate": target_kbps,
+                "size": format_filesize(est_bytes) or f"{target_kbps} kbps",
+                "proxyPath": mp3_play_path,
+                "downloadPath": mp3_path,
+                "isHighest": True,
+                "isMp3": True,
+            }
+        )
+        seen_option_keys.add(f"mp3_{target_kbps}")
+
+    # 3. Add direct progressive formats sorted highest quality first
+    for f in direct_formats:
+        ext = (f.get("ext") or "mp3").lower()
+        if ext == "mp4":
+            ext = "m4a"
+        kbps = int(round(float(f.get("abr") or f.get("tbr") or 0)))
+        opt_key = f"{ext}_{kbps}"
+        if opt_key in seen_option_keys:
+            continue
+        seen_option_keys.add(opt_key)
+
+        tok = register_proxy_job(
+            media_url=f["url"],
+            title=f"{artist} - {title}" if artist else title,
+            ext=ext,
+            suffix=f"{kbps}k" if kbps > 0 else "original",
+            proxy_url=proxy_url,
+            referer="https://audiomack.com/",
+            http_headers=f.get("http_headers") or info_headers,
+            original_url=track_url,
+            platform="audiomack",
+            format_id=str(f.get("format_id") or ""),
+            is_audio=True,
+        )
+        raw_size = f.get("filesize") or f.get("filesize_approx")
+        est_size = raw_size or (int((duration_seconds * kbps * 1000) / 8) if (duration_seconds > 0 and kbps > 0) else 0)
+        quality_text = f"{ext.upper()} {kbps} kbps" if kbps > 0 else f"{ext.upper()} (Original)"
+        is_highest = len(download_options) == 0
+        if is_highest:
+            quality_text = f"{quality_text} (Highest Quality)"
+        download_options.append(
+            {
+                "id": f"direct_{str(f.get('format_id') or len(download_options))}",
+                "label": quality_text,
+                "format": ext.upper(),
+                "bitrate": kbps or None,
+                "size": format_filesize(est_size) or f"Original {ext.upper()}",
+                "proxyPath": f"/api/proxy?token={tok}&dl=0",
+                "downloadPath": f"/api/proxy?token={tok}&dl=1",
+                "isHighest": is_highest,
+                "isMp3": ext == "mp3",
+            }
+        )
+        if len(download_options) >= 5:
+            break
+
+    # 4. Also add fallback 128 kbps MP3 conversion option if only 320/256 exists and FFmpeg is available
+    if FFMPEG_PATH and not download_options and hls_formats:
+        top_hls = hls_formats[0]
+        mp3_token = _register_audiomack_audio_job(
+            original_url=track_url,
+            media_url=top_hls["url"],
+            title=title,
+            artist=artist,
+            album=album,
+            bitrate_kbps=192,
+            proxy_url=proxy_url,
+            http_headers=top_hls.get("http_headers") or info_headers,
+        )
+        play_proxy_path = f"/api/audiomack-audio?token={mp3_token}&dl=0"
+        download_options.append(
+            {
+                "id": "mp3_192",
+                "label": "MP3 192 kbps (Highest Quality)",
+                "format": "MP3",
+                "bitrate": 192,
+                "size": format_filesize(int((duration_seconds * 192 * 1000) / 8)) if duration_seconds > 0 else "192 kbps",
+                "proxyPath": play_proxy_path,
+                "downloadPath": f"/api/audiomack-audio?token={mp3_token}&dl=1",
+                "isHighest": True,
+                "isMp3": True,
+            }
+        )
+
+    if not download_options:
+        return None
+
+    return {
+        "id": str(entry.get("id") or hashlib.sha1(track_url.encode("utf-8")).hexdigest()[:12]),
+        "url": track_url,
+        "title": title,
+        "artist": artist,
+        "featuring": featuring,
+        "album": album,
+        "duration": duration_label,
+        "durationSeconds": duration_seconds,
+        "coverUrl": cover_url,
+        "coverProxyPath": cover_proxy_path,
+        "coverDownloadPath": cover_download_path,
+        "coverExt": cover_ext.upper(),
+        "coverWidth": cover_w,
+        "coverHeight": cover_h,
+        "playProxyPath": play_proxy_path or download_options[0]["proxyPath"],
+        "bestDownload": download_options[0],
+        "formats": download_options,
+    }
+
+
+def extract_audiomack_sync(
+    url_str: str,
+    proxy_url: Optional[str] = None,
+    cookies_raw: Optional[str] = None,
+    user_agent: Optional[str] = None,
+) -> dict[str, Any]:
+    safe_ua = _sanitize_header_value(user_agent)
+    ydl_opts: dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "noplaylist": False,
+        "playlistend": 15,
+        "socket_timeout": 18,
+        "retries": 2,
+        "extractor_retries": 2,
+        "nocheckcertificate": True,
+        "geo_bypass": True,
+        "writesubtitles": False,
+        "writeautomaticsub": False,
+        "writethumbnail": False,
+        "extract_flat": False,
+        "http_headers": {
+            "User-Agent": safe_ua or DEFAULT_USER_AGENT,
+            "Accept-Language": "en-US,en;q=0.9",
+            "Referer": "https://audiomack.com/",
+            "Origin": "https://audiomack.com",
+        },
+    }
+    if proxy_url:
+        ydl_opts["proxy"] = proxy_url
+    if NODE_PATH:
+        ydl_opts["js_runtimes"] = {"node": {}}
+
+    temp_cookie_file: Optional[str] = None
+    if cookies_raw and cookies_raw.strip():
+        temp_cookie_file = _write_temp_cookies_file(cookies_raw, "audiomack")
+    if temp_cookie_file:
+        ydl_opts["cookiefile"] = temp_cookie_file
+    elif ACTIVE_COOKIE_FILE and os.path.exists(ACTIVE_COOKIE_FILE):
+        ydl_opts["cookiefile"] = ACTIVE_COOKIE_FILE
+
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url_str, download=False)
+    finally:
+        if temp_cookie_file and os.path.exists(temp_cookie_file):
+            try:
+                os.remove(temp_cookie_file)
+            except OSError:
+                pass
+
+    if not info:
+        raise ValueError("Could not extract audio information from this Audiomack URL.")
+
+    if isinstance(info.get("entries"), list) and len(info["entries"]) > 0:
+        collection_title = str(info.get("title") or info.get("playlist_title") or "").strip()[:160]
+        collection_type = "playlist" if "/playlist/" in url_str.lower() else "album"
+        first_valid = next((e for e in info["entries"] if isinstance(e, dict)), None)
+        parent_cover_url, parent_cover_w, parent_cover_h = _pick_best_audiomack_cover(info, first_valid)
+        tracks: list[dict[str, Any]] = []
+        for entry in info["entries"]:
+            if not isinstance(entry, dict):
+                continue
+            built = _build_audiomack_track_payload(
+                entry,
+                fallback_url=url_str,
+                proxy_url=proxy_url,
+                parent_album=collection_title,
+                parent_cover_url=parent_cover_url,
+                parent_cover_w=parent_cover_w,
+                parent_cover_h=parent_cover_h,
+            )
+            if built:
+                tracks.append(built)
+        if not tracks:
+            raise ValueError("No playable audio tracks were found in this Audiomack link.")
+        return {
+            "isCollection": True,
+            "collectionType": collection_type,
+            "collectionTitle": collection_title,
+            "primaryTrack": tracks[0],
+            "tracks": tracks,
+        }
+
+    track = _build_audiomack_track_payload(
+        info,
+        fallback_url=url_str,
+        proxy_url=proxy_url,
+    )
+    if not track:
+        raise ValueError("No downloadable audio stream was found for this Audiomack track.")
+    return {
+        "isCollection": False,
+        "collectionType": "song",
+        "collectionTitle": track.get("album") or "",
+        "primaryTrack": track,
+        "tracks": [track],
+    }
+
+
+def convert_audiomack_to_mp3_sync(job_id: str, job: dict[str, Any]) -> str:
+    if not FFMPEG_PATH:
+        raise RuntimeError("FFmpeg is not installed on the backend server.")
+    os.makedirs(AUDIOMACK_DIR, exist_ok=True)
+    _cleanup_old_audiomack_files()
+
+    safe_job_id = re.sub(r"[^a-zA-Z0-9_-]", "", job_id)
+    base_dir = os.path.realpath(AUDIOMACK_DIR)
+    out_path = os.path.realpath(os.path.join(base_dir, f"{safe_job_id}.mp3"))
+    if not out_path.startswith(base_dir + os.sep):
+        raise ValueError("Invalid output path.")
+    tmp_path = out_path + ".part.mp3"
+
+    media_url = str(job["media_url"])
+    bitrate_kbps = max(64, min(320, int(job.get("bitrate_kbps") or 320)))
+    headers = build_upstream_headers(
+        media_url,
+        custom_headers=job.get("http_headers"),
+        explicit_referer="https://audiomack.com/",
+    )
+    header_blob = "".join(f"{k}: {v}\r\n" for k, v in headers.items() if "\r" not in v and "\n" not in v)
+
+    cmd = [
+        FFMPEG_PATH,
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-headers",
+        header_blob,
+        "-i",
+        media_url,
+        "-vn",
+        "-c:a",
+        "libmp3lame",
+        "-b:a",
+        f"{bitrate_kbps}k",
+        "-ar",
+        "44100",
+    ]
+    if job.get("title"):
+        cmd.extend(["-metadata", f"title={str(job['title'])[:180]}"])
+    if job.get("artist"):
+        cmd.extend(["-metadata", f"artist={str(job['artist'])[:140]}"])
+    if job.get("album"):
+        cmd.extend(["-metadata", f"album={str(job['album'])[:160]}"])
+    cmd.append(tmp_path)
+
+    env = os.environ.copy()
+    if job.get("proxy_url"):
+        env["http_proxy"] = job["proxy_url"]
+        env["https_proxy"] = job["proxy_url"]
+
+    try:
+        subprocess.run(cmd, check=True, timeout=180, env=env)
+        if not os.path.exists(tmp_path) or os.path.getsize(tmp_path) == 0:
+            raise RuntimeError("FFmpeg produced an empty MP3 file.")
+        os.replace(tmp_path, out_path)
+        return out_path
+    except Exception:
+        remove_file_quietly(tmp_path)
+        raise
+
+
+@app.post("/api/audiomack", dependencies=[Depends(verify_api_key)])
+async def extract_audiomack(request: Request, payload: AudiomackRequest):
+    check_backend_rate_limit(request, "audiomack", max_requests=40, window_sec=60)
+    url_str = str(payload.url).strip()
+    parsed = urlparse(url_str)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname or not is_allowed_audiomack_host(parsed.hostname):
+        raise HTTPException(
+            status_code=400,
+            detail="Please enter a valid Audiomack track, album, or playlist URL (audiomack.com).",
+        )
+
+    canon_url = canonicalize_url(url_str)
+    cache_key = f"am:{canon_url}"
+    if cache_key in audiomack_cache:
+        return {"success": True, "cached": True, "data": audiomack_cache[cache_key]}
+
+    lock = audiomack_locks.setdefault(cache_key, asyncio.Lock())
+    try:
+        async with lock:
+            if cache_key in audiomack_cache:
+                return {"success": True, "cached": True, "data": audiomack_cache[cache_key]}
+            explicit_proxy = (
+                validate_safe_proxy_url(payload.proxyUrl)
+                if payload.proxyUrl and payload.proxyUrl.strip()
+                else None
+            )
+            data = await asyncio.to_thread(
+                extract_audiomack_sync,
+                url_str,
+                explicit_proxy,
+                payload.cookies,
+                payload.userAgent,
+            )
+            audiomack_cache[cache_key] = data
+            return {"success": True, "cached": False, "data": data}
+    except yt_dlp.utils.DownloadError as exc:
+        msg = str(exc)
+        if "private" in msg.lower() or "removed" in msg.lower() or "not found" in msg.lower():
+            raise HTTPException(
+                status_code=404,
+                detail="This Audiomack track or album was not found, is private, or has been removed.",
+            )
+        raise HTTPException(
+            status_code=422,
+            detail="Unable to extract this Audiomack link. Please verify the URL is public and valid.",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Audiomack extraction failed: {str(exc)}")
+    finally:
+        if not lock.locked() and len(audiomack_locks) > 500:
+            audiomack_locks.pop(cache_key, None)
+
+
+@app.api_route("/api/audiomack-audio", methods=["GET", "HEAD"])
+async def serve_audiomack_mp3(
+    request: Request,
+    token: str = Query(..., min_length=10),
+    dl: int = Query(default=1),
+):
+    check_backend_rate_limit(request, "audiomack_dl", max_requests=60, window_sec=60)
+    if not FFMPEG_PATH:
+        return make_browser_or_api_error(request, 503, "FFmpeg is not installed on the backend server.", dl)
+    try:
+        job_id = verify_signed_token(token, audiomack_audio_jobs)
+    except HTTPException as exc:
+        return make_browser_or_api_error(request, exc.status_code, str(exc.detail), dl)
+
+    job = audiomack_audio_jobs.get(job_id)
+    if not job:
+        return make_browser_or_api_error(
+            request,
+            410,
+            "Audio download link expired. Please fetch the Audiomack link again.",
+            dl,
+        )
+
+    lock = audiomack_audio_locks.setdefault(job_id, asyncio.Lock())
+    try:
+        async with lock:
+            ready_path = job.get("ready_path")
+            if not (ready_path and os.path.exists(ready_path) and os.path.getsize(ready_path) > 0):
+                await asyncio.wait_for(merge_semaphore.acquire(), timeout=120.0)
+                try:
+                    ready_path = await asyncio.to_thread(convert_audiomack_to_mp3_sync, job_id, job)
+                    job["ready_path"] = ready_path
+                finally:
+                    merge_semaphore.release()
+    except asyncio.TimeoutError:
+        return make_browser_or_api_error(request, 503, "Server is busy converting audio. Please try again shortly.", dl)
+    except Exception as exc:
+        return make_browser_or_api_error(request, 502, f"Failed to convert audio to MP3: {str(exc)}", dl)
+    finally:
+        if not lock.locked() and len(audiomack_audio_locks) > 500:
+            audiomack_audio_locks.pop(job_id, None)
+
+    filename = sanitize_filename(
+        f"{job.get('artist') or 'Audiomack'} - {job.get('title') or 'Track'}",
+        f"{job.get('bitrate_kbps') or 320}kbps",
+        "mp3",
+    )
+    disposition = "attachment" if dl != 0 else "inline"
+    return FileResponse(
+        path=ready_path,
+        media_type="audio/mpeg",
+        headers={
+            "Content-Disposition": f'{disposition}; filename="{filename}"; filename*=UTF-8\'\'{quote(filename)}',
+            "Cache-Control": "private, max-age=300",
+            "X-Content-Type-Options": "nosniff",
+            "Accept-Ranges": "bytes",
+        },
+    )
+
