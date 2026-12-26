@@ -5753,7 +5753,614 @@ def _build_audiomack_track_payload(
     }
 
 
-def extract_audiomack_sync(
+AUDIOMACK_API_BASE = "https://api.audiomack.com/v1"
+_AUDIOMACK_SAFE_SEG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_AUDIOMACK_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+class AudiomackExtractionError(Exception):
+    def __init__(self, status_code: int, code: str, detail: str):
+        super().__init__(detail)
+        self.status_code = status_code
+        self.code = code
+        self.detail = detail
+
+
+def _get_audiomack_oauth_creds() -> tuple[str, str]:
+    consumer_key = os.getenv("AUDIOMACK_CONSUMER_KEY", "").strip()
+    consumer_secret = os.getenv("AUDIOMACK_CONSUMER_SECRET", "").strip()
+    return consumer_key, consumer_secret
+
+
+def _oauth_percent_encode(value: Any) -> str:
+    return quote(str(value), safe="-._~")
+
+
+def _normalize_oauth_base_url(url: str) -> str:
+    parsed = urlparse(url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    port = parsed.port
+    if (scheme == "http" and port == 80) or (scheme == "https" and port == 443) or port is None:
+        netloc = host
+    else:
+        netloc = f"{host}:{port}"
+    return urlunparse((scheme, netloc, parsed.path or "/", "", "", ""))
+
+
+def _build_audiomack_oauth_header(
+    method: str,
+    url: str,
+    *,
+    consumer_key: str,
+    consumer_secret: str,
+    query_params: Optional[dict[str, Any]] = None,
+    form_params: Optional[dict[str, Any]] = None,
+) -> str:
+    oauth_params: dict[str, str] = {
+        "oauth_consumer_key": consumer_key,
+        "oauth_nonce": secrets.token_hex(16),
+        "oauth_signature_method": "HMAC-SHA1",
+        "oauth_timestamp": str(int(time.time())),
+        "oauth_version": "1.0",
+    }
+
+    sig_pairs: list[tuple[str, str]] = []
+    for src in (oauth_params, query_params or {}, form_params or {}):
+        for k, v in src.items():
+            if v is None:
+                continue
+            sig_pairs.append((_oauth_percent_encode(k), _oauth_percent_encode(v)))
+    sig_pairs.sort(key=lambda item: (item[0], item[1]))
+    param_string = "&".join(f"{k}={v}" for k, v in sig_pairs)
+
+    base_url = _normalize_oauth_base_url(url)
+    base_string = "&".join(
+        [
+            _oauth_percent_encode(method.upper()),
+            _oauth_percent_encode(base_url),
+            _oauth_percent_encode(param_string),
+        ]
+    )
+    signing_key = f"{_oauth_percent_encode(consumer_secret)}&".encode("utf-8")
+    digest = hmac.new(signing_key, base_string.encode("utf-8"), hashlib.sha1).digest()
+    oauth_params["oauth_signature"] = base64.b64encode(digest).decode("ascii")
+
+    header_parts = [
+        f'{_oauth_percent_encode(k)}="{_oauth_percent_encode(v)}"'
+        for k, v in sorted(oauth_params.items())
+    ]
+    return "OAuth " + ", ".join(header_parts)
+
+
+def _parse_audiomack_url(url_str: str) -> Optional[dict[str, str]]:
+    parsed = urlparse(url_str.strip())
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        return None
+    if not is_allowed_audiomack_host(parsed.hostname):
+        return None
+    segments = [seg for seg in parsed.path.split("/") if seg]
+    if not segments:
+        return None
+
+    kind = ""
+    artist = ""
+    slug = ""
+    if len(segments) >= 3 and segments[1].lower() in ("song", "album", "playlist"):
+        artist, kind, slug = segments[0], segments[1].lower(), segments[2]
+    elif len(segments) >= 4 and segments[1].lower() == "embed" and segments[2].lower() in ("song", "album", "playlist"):
+        artist, kind, slug = segments[0], segments[2].lower(), segments[3]
+    elif len(segments) >= 4 and segments[0].lower() == "embed" and segments[1].lower() in ("song", "album", "playlist"):
+        kind, artist, slug = segments[1].lower(), segments[2], segments[3]
+    else:
+        return None
+
+    if (
+        not (_AUDIOMACK_SAFE_SEG_RE.match(artist) and _AUDIOMACK_SAFE_SEG_RE.match(slug))
+        or artist in (".", "..")
+        or slug in (".", "..")
+        or ".." in artist
+        or ".." in slug
+    ):
+        return None
+    return {"kind": kind, "artist": artist, "slug": slug}
+
+
+def _parse_iso8601_duration(value: Any) -> int:
+    if isinstance(value, (int, float)) and value > 0:
+        return int(round(float(value)))
+    if not isinstance(value, str):
+        return 0
+    text = value.strip()
+    if text.isdigit():
+        return int(text)
+    match = re.fullmatch(
+        r"P(?:(?P<days>\d+)D)?(?:T(?:(?P<hours>\d+)H)?(?:(?P<minutes>\d+)M)?(?:(?P<seconds>\d+(?:\.\d+)?)S)?)?",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if not match:
+        return 0
+    days = int(match.group("days") or 0)
+    hours = int(match.group("hours") or 0)
+    minutes = int(match.group("minutes") or 0)
+    seconds = float(match.group("seconds") or 0.0)
+    total = days * 86400 + hours * 3600 + minutes * 60 + seconds
+    return int(round(total)) if total > 0 else 0
+
+
+def _fetch_audiomack_ld_json(
+    url_str: str,
+    proxy_url: Optional[str] = None,
+    user_agent: Optional[str] = None,
+) -> dict[str, Any]:
+    html_text = ""
+    safe_ua = _sanitize_header_value(user_agent)
+    proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
+    try:
+        res = curl_requests.get(
+            url_str,
+            impersonate="chrome",
+            timeout=15,
+            allow_redirects=True,
+            proxies=proxies,
+        )
+        if res.status_code == 200 and res.text:
+            html_text = res.text
+    except Exception:
+        html_text = ""
+
+    if not html_text:
+        try:
+            http_timeout = httpx.Timeout(connect=8.0, read=12.0, write=8.0, pool=8.0)
+            with httpx.Client(proxy=proxy_url, follow_redirects=True, timeout=http_timeout) as client:
+                res = client.get(
+                    url_str,
+                    headers={
+                        "User-Agent": safe_ua or DEFAULT_USER_AGENT,
+                        "Accept-Language": "en-US,en;q=0.9",
+                    },
+                )
+                if res.status_code == 200 and res.text:
+                    html_text = res.text
+        except Exception:
+            return {}
+
+    for raw_block in re.findall(r'<script[^>]*type=["\']application/ld\+json["\'][^>]*>(.*?)</script>', html_text, flags=re.S | re.I):
+        try:
+            parsed = json.loads(html_lib.unescape(raw_block.strip()))
+        except Exception:
+            continue
+        candidates = parsed if isinstance(parsed, list) else [parsed]
+        for obj in candidates:
+            if not isinstance(obj, dict):
+                continue
+            obj_type = str(obj.get("@type") or "").lower()
+            if obj_type not in ("musicrecording", "musicalbum", "musicplaylist"):
+                continue
+            artist_obj = obj.get("byArtist")
+            artist_name = ""
+            if isinstance(artist_obj, dict):
+                artist_name = str(artist_obj.get("name") or "").strip()
+            elif isinstance(artist_obj, list) and artist_obj and isinstance(artist_obj[0], dict):
+                artist_name = str(artist_obj[0].get("name") or "").strip()
+            album_obj = obj.get("inAlbum")
+            album_name = str(album_obj.get("name") or "").strip() if isinstance(album_obj, dict) else ""
+            image_val = obj.get("image")
+            cover_url = ""
+            if isinstance(image_val, str) and image_val.startswith(("http://", "https://")):
+                cover_url = image_val.strip()
+            elif isinstance(image_val, list) and image_val and isinstance(image_val[0], str):
+                if image_val[0].startswith(("http://", "https://")):
+                    cover_url = image_val[0].strip()
+            return {
+                "title": str(obj.get("name") or "").strip(),
+                "artist": artist_name,
+                "album": album_name,
+                "duration": _parse_iso8601_duration(obj.get("duration")),
+                "cover_url": cover_url,
+            }
+    return {}
+
+
+def _audiomack_v1_request(
+    method: str,
+    api_path: str,
+    *,
+    query_params: Optional[dict[str, Any]] = None,
+    form_params: Optional[dict[str, Any]] = None,
+    proxy_url: Optional[str] = None,
+    user_agent: Optional[str] = None,
+) -> dict[str, Any]:
+    consumer_key, consumer_secret = _get_audiomack_oauth_creds()
+    if not consumer_key or not consumer_secret:
+        raise AudiomackExtractionError(
+            503,
+            "missing_credentials",
+            "Audiomack API credentials are not configured on the backend. Please set AUDIOMACK_CONSUMER_KEY and AUDIOMACK_CONSUMER_SECRET.",
+        )
+    if not api_path.startswith("/") or ".." in api_path or "\r" in api_path or "\n" in api_path:
+        raise AudiomackExtractionError(400, "invalid_path", "Invalid Audiomack API path.")
+
+    url = f"{AUDIOMACK_API_BASE}{api_path}"
+    safe_ua = _sanitize_header_value(user_agent)
+    auth_header = _build_audiomack_oauth_header(
+        method,
+        url,
+        consumer_key=consumer_key,
+        consumer_secret=consumer_secret,
+        query_params=query_params,
+        form_params=form_params,
+    )
+    headers: dict[str, str] = {
+        "Authorization": auth_header,
+        "Accept": "application/json",
+        "User-Agent": safe_ua or DEFAULT_USER_AGENT,
+        "Origin": "https://audiomack.com",
+        "Referer": "https://audiomack.com/",
+    }
+    if method.upper() == "POST":
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+
+    http_timeout = httpx.Timeout(connect=10.0, read=18.0, write=10.0, pool=10.0)
+    try:
+        with httpx.Client(proxy=proxy_url, follow_redirects=False, timeout=http_timeout) as client:
+            if method.upper() == "POST":
+                resp = client.post(url, params=query_params, data=form_params or {}, headers=headers)
+            else:
+                resp = client.get(url, params=query_params, headers=headers)
+    except httpx.TimeoutException as exc:
+        raise AudiomackExtractionError(504, "timeout", "Timed out contacting Audiomack API.") from exc
+    except httpx.RequestError as exc:
+        raise AudiomackExtractionError(502, "network_error", f"Could not reach Audiomack API: {str(exc)}") from exc
+
+    if resp.status_code == 401:
+        # Use 502 so Next.js/clients do not confuse upstream OAuth 401 with SaveVibe X-API-Key 401
+        raise AudiomackExtractionError(
+            502,
+            "unauthorized",
+            "Audiomack API rejected the OAuth credentials (401). Please verify AUDIOMACK_CONSUMER_KEY and AUDIOMACK_CONSUMER_SECRET on the backend.",
+        )
+    if resp.status_code == 403:
+        raise AudiomackExtractionError(
+            403,
+            "forbidden",
+            "Audiomack API denied access to this track or server IP (403).",
+        )
+    if resp.status_code == 404:
+        raise AudiomackExtractionError(
+            404,
+            "not_found",
+            "This Audiomack track, album, or playlist was not found, is private, or has been removed.",
+        )
+    if resp.status_code == 429:
+        raise AudiomackExtractionError(
+            429,
+            "rate_limited",
+            "Audiomack API rate limit reached. Please try again shortly.",
+        )
+    if resp.status_code >= 400:
+        raise AudiomackExtractionError(
+            502,
+            "api_error",
+            f"Audiomack API returned HTTP {resp.status_code}.",
+        )
+
+    try:
+        payload = resp.json()
+    except ValueError as exc:
+        raise AudiomackExtractionError(
+            502,
+            "invalid_json",
+            "Audiomack API returned a non-JSON response.",
+        ) from exc
+
+    if not isinstance(payload, dict):
+        raise AudiomackExtractionError(502, "invalid_schema", "Unexpected Audiomack API response format.")
+    return payload
+
+
+def _extract_stream_url_from_payload(payload: Any) -> str:
+    if isinstance(payload, str):
+        candidate = payload.strip()
+        if candidate.startswith(("http://", "https://")) and urlparse(candidate).hostname:
+            return candidate
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    for key in ("signedUrl", "signed_url", "streaming_url", "stream_url", "url"):
+        val = payload.get(key)
+        if isinstance(val, str):
+            candidate = val.strip()
+            if candidate.startswith(("http://", "https://")) and urlparse(candidate).hostname:
+                return candidate
+    nested = payload.get("results")
+    if isinstance(nested, dict):
+        return _extract_stream_url_from_payload(nested)
+    return ""
+
+
+def _guess_audiomack_stream_ext(stream_url: str) -> tuple[str, str]:
+    try:
+        path = urlparse(stream_url).path.lower()
+    except Exception:
+        path = ""
+    if ".m3u8" in path or "hls" in path:
+        return "m3u8", "m3u8_native"
+    if ".mp3" in path:
+        return "mp3", "https"
+    if ".flac" in path:
+        return "flac", "https"
+    if ".wav" in path:
+        return "wav", "https"
+    if ".ogg" in path:
+        return "ogg", "https"
+    if ".opus" in path:
+        return "opus", "https"
+    if ".aac" in path:
+        return "aac", "https"
+    if ".m4a" in path or ".mp4" in path:
+        return "m4a", "https"
+    return "mp3", "https"
+
+
+def _fetch_audiomack_play_stream(
+    track_id: str,
+    *,
+    proxy_url: Optional[str] = None,
+    user_agent: Optional[str] = None,
+) -> str:
+    safe_id = str(track_id).strip()
+    if not _AUDIOMACK_SAFE_ID_RE.match(safe_id):
+        raise AudiomackExtractionError(502, "invalid_track_id", "Audiomack returned an invalid track ID.")
+
+    session_id = f"sv_{secrets.token_hex(8)}"
+    attempts = (
+        ("POST", f"/music/{safe_id}/play", {"session": session_id, "environment": "desktop-web"}),
+        ("POST", f"/music/{safe_id}/play", {}),
+        ("GET", f"/music/play/{safe_id}", None),
+    )
+    last_err: Optional[AudiomackExtractionError] = None
+    for method, api_path, form_data in attempts:
+        try:
+            payload = _audiomack_v1_request(
+                method,
+                api_path,
+                form_params=form_data,
+                proxy_url=proxy_url,
+                user_agent=user_agent,
+            )
+            stream_url = _extract_stream_url_from_payload(payload)
+            if stream_url:
+                return stream_url
+        except AudiomackExtractionError as exc:
+            last_err = exc
+            if exc.status_code in (403, 429) or exc.code in ("unauthorized", "missing_credentials"):
+                raise
+            continue
+    if last_err:
+        raise last_err
+    raise AudiomackExtractionError(422, "no_stream", "Audiomack did not return a playable audio stream for this track.")
+
+
+def _normalize_audiomack_v1_entry(
+    item: dict[str, Any],
+    *,
+    fallback_url: str,
+    proxy_url: Optional[str],
+    user_agent: Optional[str],
+    ld_meta: Optional[dict[str, Any]] = None,
+    parent_album: str = "",
+    parent_cover_url: str = "",
+) -> Optional[dict[str, Any]]:
+    track_id = str(item.get("id") or "").strip()
+    stream_url = _extract_stream_url_from_payload(
+        {
+            "signedUrl": item.get("signedUrl"),
+            "signed_url": item.get("signed_url"),
+            "streaming_url": item.get("streaming_url"),
+            "stream_url": item.get("stream_url"),
+        }
+    )
+    if not stream_url and track_id:
+        stream_url = _fetch_audiomack_play_stream(
+            track_id,
+            proxy_url=proxy_url,
+            user_agent=user_agent,
+        )
+    if not stream_url:
+        return None
+
+    uploader = item.get("uploader") if isinstance(item.get("uploader"), dict) else {}
+    title = str(item.get("title") or (ld_meta or {}).get("title") or "Audiomack Track").strip()
+    artist = str(
+        item.get("artist")
+        or uploader.get("name")
+        or (ld_meta or {}).get("artist")
+        or "Unknown Artist"
+    ).strip()
+
+    artists_list: list[str] = []
+    raw_feat = item.get("featuring") or item.get("featured") or ""
+    if isinstance(raw_feat, str) and raw_feat.strip():
+        for part in re.split(r"\s*(?:,|&|\band\b|\bx\b)\s*", raw_feat, flags=re.IGNORECASE):
+            if part.strip():
+                artists_list.append(part.strip())
+    elif isinstance(raw_feat, list):
+        for entry_feat in raw_feat:
+            if isinstance(entry_feat, str) and entry_feat.strip():
+                artists_list.append(entry_feat.strip())
+            elif isinstance(entry_feat, dict) and str(entry_feat.get("name") or "").strip():
+                artists_list.append(str(entry_feat["name"]).strip())
+
+    album = str(
+        item.get("album")
+        or parent_album
+        or (ld_meta or {}).get("album")
+        or ""
+    ).strip()
+
+    duration_sec = _parse_iso8601_duration(item.get("duration") or (ld_meta or {}).get("duration") or 0)
+
+    thumbnails: list[dict[str, Any]] = []
+    for img_key in ("image_base", "image", "artwork"):
+        raw_img = item.get(img_key)
+        if isinstance(raw_img, str) and raw_img.startswith(("http://", "https://")):
+            thumbnails.append({"url": raw_img.strip(), "width": 0, "height": 0, "preference": 2 if img_key == "image_base" else 1})
+    if ld_meta and ld_meta.get("cover_url"):
+        thumbnails.append({"url": ld_meta["cover_url"], "width": 0, "height": 0, "preference": 0})
+    if parent_cover_url:
+        thumbnails.append({"url": parent_cover_url, "width": 0, "height": 0, "preference": -1})
+
+    artist_slug = str(uploader.get("url_slug") or item.get("artist_slug") or "").strip()
+    track_slug = str(item.get("url_slug") or "").strip()
+    webpage_url = fallback_url
+    if artist_slug and track_slug and _AUDIOMACK_SAFE_SEG_RE.match(artist_slug) and _AUDIOMACK_SAFE_SEG_RE.match(track_slug):
+        webpage_url = f"https://audiomack.com/{artist_slug}/song/{track_slug}"
+    elif isinstance(item.get("canonical_url"), str) and item["canonical_url"].startswith("https://audiomack.com/"):
+        webpage_url = item["canonical_url"].strip()
+
+    ext, protocol = _guess_audiomack_stream_ext(stream_url)
+    bitrate = 0
+    try:
+        raw_br = item.get("bitrate") or item.get("abr")
+        if raw_br:
+            bitrate = float(raw_br)
+    except (ValueError, TypeError):
+        bitrate = 0
+
+    stream_headers = {
+        "Referer": "https://audiomack.com/",
+        "Origin": "https://audiomack.com",
+        "User-Agent": _sanitize_header_value(user_agent) or DEFAULT_USER_AGENT,
+    }
+    return {
+        "id": track_id or hashlib.sha1(webpage_url.encode("utf-8")).hexdigest()[:12],
+        "webpage_url": webpage_url,
+        "title": title,
+        "artist": artist,
+        "artists": artists_list,
+        "album": album,
+        "duration": duration_sec,
+        "thumbnails": thumbnails,
+        "http_headers": stream_headers,
+        "formats": [
+            {
+                "format_id": f"am_{ext}",
+                "url": stream_url,
+                "ext": ext,
+                "protocol": protocol,
+                "vcodec": "none",
+                "acodec": "mp3" if ext == "mp3" else ("aac" if ext in ("m4a", "aac") else ext),
+                "abr": bitrate or None,
+                "http_headers": stream_headers,
+            }
+        ],
+    }
+
+
+def _extract_audiomack_via_api_v1(
+    url_str: str,
+    *,
+    proxy_url: Optional[str] = None,
+    user_agent: Optional[str] = None,
+) -> dict[str, Any]:
+    parsed = _parse_audiomack_url(url_str)
+    if not parsed:
+        raise AudiomackExtractionError(
+            400,
+            "invalid_url",
+            "Please enter a valid Audiomack song, album, or playlist URL (e.g. https://audiomack.com/artist/song/track-name).",
+        )
+
+    kind = parsed["kind"]
+    artist = parsed["artist"]
+    slug = parsed["slug"]
+    api_path = f"/music/{kind}/{quote(artist, safe='')}/{quote(slug, safe='')}"
+    raw_resp = _audiomack_v1_request("GET", api_path, proxy_url=proxy_url, user_agent=user_agent)
+    results = raw_resp.get("results") if isinstance(raw_resp.get("results"), dict) else raw_resp
+
+    if kind == "song":
+        if not isinstance(results, dict):
+            raise AudiomackExtractionError(502, "invalid_schema", "Audiomack API returned an empty song object.")
+        ld_meta = {}
+        if not (results.get("duration") and (results.get("image_base") or results.get("image"))):
+            ld_meta = _fetch_audiomack_ld_json(url_str, proxy_url=proxy_url, user_agent=user_agent)
+        entry = _normalize_audiomack_v1_entry(
+            results,
+            fallback_url=url_str,
+            proxy_url=proxy_url,
+            user_agent=user_agent,
+            ld_meta=ld_meta,
+        )
+        if not entry:
+            raise AudiomackExtractionError(422, "no_stream", "No playable audio stream was found for this Audiomack track.")
+        track = _build_audiomack_track_payload(entry, fallback_url=url_str, proxy_url=proxy_url)
+        if not track:
+            raise AudiomackExtractionError(422, "no_stream", "No downloadable audio stream was found for this Audiomack track.")
+        return {
+            "isCollection": False,
+            "collectionType": "song",
+            "collectionTitle": track.get("album") or "",
+            "primaryTrack": track,
+            "tracks": [track],
+        }
+
+    # Album or Playlist
+    raw_tracks = results.get("tracks") if isinstance(results, dict) else None
+    if not isinstance(raw_tracks, list) or not raw_tracks:
+        raise AudiomackExtractionError(404, "not_found", f"No playable tracks were found in this Audiomack {kind}.")
+
+    collection_title = str((results or {}).get("title") or "").strip()[:160]
+    parent_cover_url = ""
+    for img_key in ("image_base", "image", "artwork"):
+        val = (results or {}).get(img_key)
+        if isinstance(val, str) and val.startswith(("http://", "https://")):
+            parent_cover_url = val.strip()
+            break
+
+    tracks: list[dict[str, Any]] = []
+    for item in raw_tracks[:15]:
+        if not isinstance(item, dict):
+            continue
+        try:
+            entry = _normalize_audiomack_v1_entry(
+                item,
+                fallback_url=url_str,
+                proxy_url=proxy_url,
+                user_agent=user_agent,
+                parent_album=collection_title,
+                parent_cover_url=parent_cover_url,
+            )
+        except AudiomackExtractionError as exc:
+            if exc.code in ("unauthorized", "missing_credentials", "forbidden", "rate_limited"):
+                raise
+            continue
+        if not entry:
+            continue
+        built = _build_audiomack_track_payload(
+            entry,
+            fallback_url=str(entry.get("webpage_url") or url_str),
+            proxy_url=proxy_url,
+            parent_album=collection_title,
+            parent_cover_url=parent_cover_url,
+        )
+        if built:
+            tracks.append(built)
+
+    if not tracks:
+        raise AudiomackExtractionError(422, "no_stream", f"No downloadable audio streams were found in this Audiomack {kind}.")
+
+    return {
+        "isCollection": True,
+        "collectionType": kind,
+        "collectionTitle": collection_title,
+        "primaryTrack": tracks[0],
+        "tracks": tracks,
+    }
+
+
+def _extract_audiomack_via_ytdlp(
     url_str: str,
     proxy_url: Optional[str] = None,
     cookies_raw: Optional[str] = None,
@@ -5854,6 +6461,56 @@ def extract_audiomack_sync(
     }
 
 
+def extract_audiomack_sync(
+    url_str: str,
+    proxy_url: Optional[str] = None,
+    cookies_raw: Optional[str] = None,
+    user_agent: Optional[str] = None,
+) -> dict[str, Any]:
+    consumer_key, consumer_secret = _get_audiomack_oauth_creds()
+    has_creds = bool(consumer_key and consumer_secret)
+
+    # 1. Primary path: official api.audiomack.com/v1 with OAuth 1.0a HMAC-SHA1
+    if has_creds:
+        try:
+            return _extract_audiomack_via_api_v1(url_str, proxy_url=proxy_url, user_agent=user_agent)
+        except AudiomackExtractionError as exc:
+            # Surface explicit auth, permission, missing track, rate limit, or bad URL errors directly
+            if exc.status_code in (400, 403, 404, 429) or exc.code == "unauthorized":
+                raise
+            # Otherwise fall through to yt-dlp as a secondary backup
+            print(f"[AUDIOMACK] API v1 fallback to yt-dlp ({exc.code}): {exc.detail}")
+
+    # 2. Fallback path: yt-dlp built-in extractor (legacy endpoint; works if upstream fixes it)
+    try:
+        return _extract_audiomack_via_ytdlp(
+            url_str,
+            proxy_url=proxy_url,
+            cookies_raw=cookies_raw,
+            user_agent=user_agent,
+        )
+    except yt_dlp.utils.DownloadError as exc:
+        msg = str(exc)
+        low = msg.lower()
+        if "private" in low or "removed" in low or "not found" in low:
+            raise AudiomackExtractionError(
+                404,
+                "not_found",
+                "This Audiomack track or album was not found, is private, or has been removed.",
+            ) from exc
+        if not has_creds and ("failed to parse json" in low or "jsondecodeerror" in low or "<!doctype" in low):
+            raise AudiomackExtractionError(
+                503,
+                "missing_credentials",
+                "Audiomack API credentials are not configured on the backend, and yt-dlp's legacy Audiomack endpoint is returning HTML. Please set AUDIOMACK_CONSUMER_KEY and AUDIOMACK_CONSUMER_SECRET in the backend .env.",
+            ) from exc
+        raise AudiomackExtractionError(
+            422,
+            "extract_failed",
+            "Unable to extract this Audiomack link. Please verify the URL is public and valid.",
+        ) from exc
+
+
 def convert_audiomack_to_mp3_sync(job_id: str, job: dict[str, Any]) -> str:
     if not FFMPEG_PATH:
         raise RuntimeError("FFmpeg is not installed on the backend server.")
@@ -5874,7 +6531,11 @@ def convert_audiomack_to_mp3_sync(job_id: str, job: dict[str, Any]) -> str:
         custom_headers=job.get("http_headers"),
         explicit_referer="https://audiomack.com/",
     )
-    header_blob = "".join(f"{k}: {v}\r\n" for k, v in headers.items() if "\r" not in v and "\n" not in v)
+    header_blob = "".join(
+        f"{k}: {v}\r\n"
+        for k, v in headers.items()
+        if "\r" not in k and "\n" not in k and ":" not in k and "\r" not in v and "\n" not in v
+    )
 
     cmd = [
         FFMPEG_PATH,
@@ -5953,6 +6614,8 @@ async def extract_audiomack(request: Request, payload: AudiomackRequest):
             )
             audiomack_cache[cache_key] = data
             return {"success": True, "cached": False, "data": data}
+    except AudiomackExtractionError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail)
     except yt_dlp.utils.DownloadError as exc:
         msg = str(exc)
         if "private" in msg.lower() or "removed" in msg.lower() or "not found" in msg.lower():
